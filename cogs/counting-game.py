@@ -1,25 +1,25 @@
 import discord
 from discord.ext import commands
 import aiosqlite
-import channels
-
+from setup_config_db import get_channel_config
+from simpleeval import simple_eval
 
 async def init_db(db: aiosqlite.Connection):
     await db.execute(
         """CREATE TABLE IF NOT EXISTS counting (
-                                                    current_count INTEGER,
-                                                    last_member_id INTEGER,
-                                                    server_id INTEGER PRIMARY KEY
-                                                )"""
+                                                   current_count INTEGER,
+                                                   last_member_id INTEGER,
+                                                   server_id INTEGER PRIMARY KEY
+           )"""
     )
     await db.execute(
         """CREATE TABLE IF NOT EXISTS stats (
-                                                    server_id INTEGER,
-                                                    member_id INTEGER,
-                                                    highest_count INTEGER,
-                                                    fails INTEGER,
-                                                    successes INTEGER,
-                                                    PRIMARY KEY (server_id, member_id)
+                                                server_id INTEGER,
+                                                member_id INTEGER,
+                                                highest_count INTEGER,
+                                                fails INTEGER,
+                                                successes INTEGER,
+                                                PRIMARY KEY (server_id, member_id)
            )"""
     )
     await db.commit()
@@ -57,6 +57,7 @@ async def save_stats(db: aiosqlite.Connection, user_id: int, server_id: int, suc
 class CountingGame(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.config_db = bot.configdb
 
     async def cog_load(self):
         await init_db(db=self.bot.counting_db)
@@ -64,43 +65,40 @@ class CountingGame(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.guild.id is None:
+        if message.author.bot or message.guild is None:
             return
 
-        config = channels.get_config(message.guild.id)
-        counting_channel_id = config.counting_channel_id
+        config = await get_channel_config(self.config_db, message.guild.id)
+        counting_channel_id = config["counting_channel_id"]
 
         if message.channel.id == counting_channel_id:
-            if message.author.bot:
-                return
+            calculation = True
+
             self.db = self.bot.counting_db
-
             data = await get_counting_data(db=self.db, server_id=message.guild.id)
-            if data:
-                current_count, last_member_id = data[0], data[1]
+            current_count, last_member_id = (data[0], data[1]) if data else (0, None)
+
+            content = message.content.strip()
+            new_count = None
+
+            if calculation == 1:
+                try:
+                    result = simple_eval(content)
+                    if isinstance(result, (int, float)):
+                        new_count = int(result)
+                except Exception:
+                    return
             else:
-                current_count, last_member_id = 0, None
-
-            if not message.content.strip().isdigit():
-                return
-
-            if not message.content.strip().isdigit():
-                return
-
-            new_count = int(message.content.strip())
+                if content.isdigit():
+                    new_count = int(content)
+                else:
+                    return
 
             reason = None
             if last_member_id == message.author.id:
-                reason = "Du kannst nicht zweimal hintereinander Zählen."
-
+                reason = "Du kannst nicht zweimal hintereinander zählen."
             elif new_count != current_count + 1:
                 reason = "Falsche Zahl."
-
-            stat_data = await get_stat_data(db=self.db, server_id=message.guild.id, member_id=message.author.id)
-            if stat_data is not None:
-                highest = stat_data[0]
-            else:
-                highest = 0
 
             if reason is not None:
                 embed = discord.Embed(
@@ -111,14 +109,10 @@ class CountingGame(commands.Cog):
                 await message.reply(embed=embed, content=message.author.mention)
                 await continue_count(self.db, message.guild.id, 0, None)
                 await save_stats(self.db, message.author.id, message.guild.id, False)
-                return
-
-
             else:
                 await message.add_reaction("✅")
                 db_count = current_count + 1
-                user_id = message.author.id
-                await continue_count(self.db, message.guild.id, db_count, user_id)
+                await continue_count(self.db, message.guild.id, db_count, message.author.id)
                 await save_stats(self.db, message.author.id, message.guild.id, True, db_count)
 
 class StatCommand(commands.Cog):

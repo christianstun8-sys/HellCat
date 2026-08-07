@@ -1,15 +1,8 @@
 import discord
 from discord.ext import commands, tasks
 from datetime import datetime, timedelta
-import aiosqlite
-import asyncio
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
-import io
-
-import channels
-
-EXCLUDED_GUILD_ID = 1363137083148865598
+from setup_config_db import get_role_config, get_channel_config
 
 class LeaderboardView(discord.ui.View):
     def __init__(self, cog, total_users, interaction, embed_color):
@@ -35,7 +28,6 @@ class LeaderboardView(discord.ui.View):
         self.current_page -= 1
         await self.update_leaderboard(interaction)
 
-
     @discord.ui.button(label="Weiter →", style=discord.ButtonStyle.blurple)
     async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user != self.interaction.user:
@@ -57,22 +49,33 @@ class LeaderboardView(discord.ui.View):
         except:
             pass
 
+class RankView(discord.ui.View):
+    def __init__(self, cog, user: discord.Member):
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.user = user
+
+    @discord.ui.button(label="Aktualisieren", style=discord.ButtonStyle.secondary, emoji="🔄")
+    async def refresh_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        xp, lvl, dm, dvm, streak, lsd = await self.cog._get_user_data_and_reset_daily_limits(interaction.guild_id, self.user.id)
+
+        required_xp = self.cog.xp_needed_for_level(lvl)
+        embed = self.cog._create_rank_embed(self.user, xp, required_xp, lvl, streak)
+
+        await interaction.response.edit_message(embed=embed, view=self)
+
 class Leveling(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.db_dir = Path(__file__).parent.parent / "databases"
-        self.db_name = self.db_dir / 'levels.db'
+        self.db_name = self.db_dir / 'levels.configdb'
         self.db = bot.level_db
 
         self.MESSAGE_XP = 1
-        self.VOICE_XP_PER_MINUTE = 2
+        self.VOICE_XP_PER_MINUTE = 0.5
         self.MAX_MESSAGES_PER_DAY = 200
         self.MAX_VOICE_MINUTES_PER_DAY = 180
         self.STREAK_XP_BONUS_MULTIPLIER = 10
-
-        self.data_base_path = Path(__file__).parent.parent / "data"
-        self.RANK_CARD_BACKGROUND_PATH = self.data_base_path / "rank_card_background.png"
-        self.FONT_PATH = self.data_base_path / "arial.ttf"
 
         self.voice_xp_task.start()
 
@@ -97,7 +100,7 @@ class Leveling(commands.Cog):
         await self.db.commit()
 
     def xp_needed_for_level(self, level):
-        return 5 * (level ** 2) + (50 * level) + 100
+        return 100 + (level * 50)
 
     def get_xp_multiplier(self):
         return 2 if datetime.now().weekday() >= 5 else 1
@@ -130,15 +133,15 @@ class Leveling(commands.Cog):
         return xp, level, daily_messages, daily_voice_minutes, current_streak, last_streak_date
 
     async def _check_and_assign_level_role(self, member: discord.Member, new_level: int):
-        config = channels.get_config(member.guild.id)
-        if not config or not member.guild.me.guild_permissions.manage_roles:
+        role_config = await get_role_config(self.bot.configdb, member.guild.id)
+        if not role_config:
             return
 
         server_roles = {
-            100: config.lvl100,
-            50: config.lvl50,
-            25: config.lvl25,
-            10: config.lvl10
+            100: role_config["lvl100_id"],
+            50: role_config["lvl50_id"],
+            25: role_config["lvl25_id"],
+            10: role_config["lvl10_id"],
         }
         all_role_ids = [r_id for r_id in server_roles.values() if r_id]
 
@@ -161,11 +164,11 @@ class Leveling(commands.Cog):
                 await member.add_roles(target_role, reason=f"Level {new_level} erreicht")
 
     async def send_level_up_message(self, member: discord.Member, new_level: int):
-        config = channels.get_config(member.guild.id)
-        if not config or not config.levelup_channel_id:
+        config = await get_channel_config(self.bot.configdb, member.guild.id)
+        if not config or not config["level_up_channel_id"]:
             return
 
-        channel = self.bot.get_channel(config.levelup_channel_id)
+        channel = self.bot.get_channel(config["level_up_channel_id"])
         if channel:
             embed = discord.Embed(
                 title="🎉 Levelaufstieg!",
@@ -204,7 +207,7 @@ class Leveling(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild or not self.db or message.guild.id == EXCLUDED_GUILD_ID:
+        if message.author.bot or not message.guild or not self.db:
             return
 
         guild_id, user_id = message.guild.id, message.author.id
@@ -217,16 +220,17 @@ class Leveling(commands.Cog):
             if daily_messages == 0:
                 today_date = datetime.now().date()
                 yesterday = today_date - timedelta(days=1)
-                if last_streak_date is not None:
+
+                if last_streak_date:
                     last_streak_dt = datetime.strptime(last_streak_date, '%Y-%m-%d').date()
                 else:
-                    last_streak_dt = datetime.now().date()
-
+                    last_streak_dt = today_date
 
                 if last_streak_dt == yesterday:
                     new_streak += 1
                 elif last_streak_dt < yesterday:
                     new_streak = 1
+
                 new_last_streak_date = today_date.strftime('%Y-%m-%d')
 
                 if new_streak > 1:
@@ -237,9 +241,10 @@ class Leveling(commands.Cog):
                     )
                     streakembed.set_thumbnail(url=message.author.display_avatar.url)
                     await message.channel.send(embed=streakembed)
-                    streak_bonus = new_streak * self.STREAK_XP_BONUS_MULTIPLIER
 
-            xp_to_add = (self.MESSAGE_XP * xp_multiplier) + streak_bonus
+            base_xp = self.MESSAGE_XP * xp_multiplier
+            streak_bonus = min(new_streak, 5)
+            xp_to_add = base_xp + streak_bonus
             await self._update_xp_and_counters(guild_id, user_id, xp, level, xp_to_add, daily_messages + 1, daily_voice_minutes, new_streak, new_last_streak_date)
             await self.db.commit()
 
@@ -250,12 +255,14 @@ class Leveling(commands.Cog):
 
         xp_multiplier = self.get_xp_multiplier()
         for guild in self.bot.guilds:
-            # Skip the excluded guild in the loop
-            if guild.id == EXCLUDED_GUILD_ID:
-                continue
-
             for member in guild.members:
-                if member.voice and member.voice.channel and not member.bot and not member.voice.self_mute:
+                if (
+                        member.voice
+                        and member.voice.channel
+                        and not member.bot
+                        and not member.voice.self_mute
+                        and not member.voice.self_deaf
+                ):
                     xp, level, dm, dvm, streak, lsd = await self._get_user_data_and_reset_daily_limits(guild.id, member.id)
                     if dvm < self.MAX_VOICE_MINUTES_PER_DAY:
                         await self._update_xp_and_counters(guild.id, member.id, xp, level, self.VOICE_XP_PER_MINUTE * xp_multiplier, dm, dvm + 1, streak, lsd)
@@ -284,9 +291,6 @@ class Leveling(commands.Cog):
 
     @discord.app_commands.command(name="leaderboard", description="Zeigt das Level-Ranking an.")
     async def leaderboard_command(self, interaction: discord.Interaction):
-        if interaction.guild_id == EXCLUDED_GUILD_ID:
-            return await interaction.response.send_message("Das Level-System ist auf diesem Server deaktiviert.", ephemeral=True)
-
         await interaction.response.defer()
         async with self.db.execute("SELECT COUNT(*) FROM levels WHERE guild_id = ?", (interaction.guild_id,)) as cursor:
             total = (await cursor.fetchone())[0]
@@ -297,52 +301,41 @@ class Leveling(commands.Cog):
         embed = await self._create_leaderboard_embed(interaction.guild, 0, 10, total)
         await interaction.followup.send(embed=embed, view=LeaderboardView(self, total, interaction, discord.Color.dark_red()))
 
-    async def _create_rank_card(self, username, avatar_bytes, current_xp, required_xp, level, streak):
-        WIDTH, HEIGHT = 1278, 852
-        img = Image.new("RGBA", (WIDTH, HEIGHT), (30, 30, 30, 255))
+    def _create_rank_embed(self, user, current_xp, required_xp, level, streak):
+        progress = min(current_xp / required_xp, 1.0) if required_xp > 0 else 0
 
-        if self.RANK_CARD_BACKGROUND_PATH.exists():
-            img = Image.open(self.RANK_CARD_BACKGROUND_PATH).convert("RGBA").resize((WIDTH, HEIGHT))
+        bar_length = 15
+        filled_blocks = int(progress * bar_length)
+        empty_blocks = bar_length - filled_blocks
+        progress_bar = "█" * filled_blocks + "░" * empty_blocks
 
-        draw = ImageDraw.Draw(img)
+        embed = discord.Embed(
+            title=f"Rank Übersicht",
+            color=discord.Color.dark_red()
+        )
+        embed.set_author(name=user.display_name, icon_url=user.display_avatar.url)
+        embed.set_thumbnail(url=user.display_avatar.url)
 
-        avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((260, 260))
-        img.paste(avatar, (100, HEIGHT // 2 - 130), avatar.split()[3])
+        embed.add_field(name="Level", value=f"**{level}**", inline=True)
+        embed.add_field(name="Streak", value=f"**{streak} Tage**", inline=True)
+        embed.add_field(name="XP", value=f"**{int(current_xp)} / {required_xp}**", inline=True)
 
-        try:
-            font = ImageFont.truetype(str(self.FONT_PATH), 50)
-            small_font = ImageFont.truetype(str(self.FONT_PATH), 35)
-        except OSError:
-            font = ImageFont.load_default()
-            small_font = ImageFont.load_default()
-            print(f"WARNUNG: Schriftart nicht unter {self.FONT_PATH} gefunden!")
+        embed.add_field(
+            name="Fortschritt",
+            value=f"`[{progress_bar}]` **{int(progress * 100)}%**",
+            inline=False
+        )
 
-        draw.text((420, 300), f"{username}", font=font, fill="white")
-        draw.text((420, 370), f"Level {level} | Streak: {streak} Tage", font=small_font, fill=(200, 200, 200))
-
-        bar_x, bar_y, bar_w, bar_h = 420, 450, 600, 500
-        draw.rounded_rectangle((bar_x, 450, bar_x + 600, 500), radius=25, fill=(60, 60, 60))
-
-        progress = min(current_xp / required_xp, 1.0)
-        if progress > 0:
-            draw.rounded_rectangle((bar_x, 450, bar_x + int(600 * progress), 500), radius=25, fill=(120, 190, 255))
-
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        buf.seek(0)
-        return buf
+        return embed
 
     @discord.app_commands.command(name="rank", description="Zeigt deinen Level-Fortschritt an.")
     async def rank_command(self, interaction: discord.Interaction, member: discord.Member = None):
-        if interaction.guild_id == EXCLUDED_GUILD_ID:
-            return await interaction.response.send_message("Das Level-System ist auf diesem Server deaktiviert.", ephemeral=True)
-
-        await interaction.response.defer()
         user = member or interaction.user
         xp, lvl, dm, dvm, streak, lsd = await self._get_user_data_and_reset_daily_limits(interaction.guild_id, user.id)
 
-        card = await self._create_rank_card(user.display_name, await user.display_avatar.read(), xp, self.xp_needed_for_level(lvl), lvl, streak)
-        await interaction.followup.send(file=discord.File(card, filename="rank.png"))
+        required_xp = self.xp_needed_for_level(lvl)
+        embed = self._create_rank_embed(user, xp, required_xp, lvl, streak)
+        await interaction.response.send_message(embed=embed, view=RankView(self, user))
 
     async def cog_unload(self):
         self.voice_xp_task.cancel()

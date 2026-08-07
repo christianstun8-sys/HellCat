@@ -62,7 +62,7 @@ class ByeMessage(commands.Cog):
                     color=discord.Color.light_gray()
                 )
         except discord.Forbidden:
-            bembed = discord.Embed(description=f"{member.name} hat den Server verlassen (Status unbekannt).")
+            bembed = discord.Embed(description=f"{member.name} hat den Server verlassen.")
 
         bembed.set_thumbnail(url=member.display_avatar.url)
         await guild.system_channel.send(embed=bembed)
@@ -71,7 +71,6 @@ class ByeMessage(commands.Cog):
 class BoostMessage(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-
 
     @commands.Cog.listener()
     async def on_guild_update(self, before, after):

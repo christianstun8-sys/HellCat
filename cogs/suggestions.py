@@ -1,12 +1,9 @@
-from pathlib import Path
 import discord
 from discord.ext import commands
 from discord import ui
 import aiosqlite
 import time
-import asyncio
-
-import channels
+from setup_config_db import get_channel_config
 
 vote_cooldowns = {}
 
@@ -53,6 +50,8 @@ async def update_vote(interaction: discord.Interaction, message_id: int, new_vot
 
     await interaction.message.edit(embed=embed)
     await interaction.response.send_message("Deine Stimme wurde gespeichert!", ephemeral=True)
+
+
 
 
 class UpvoteButton(ui.Button):
@@ -131,9 +130,10 @@ choice1 = discord.SelectOption(label="Ja", value="Du wirst beim Voting gezeigt."
 choice2 = discord.SelectOption(label="Nein", value="Du wirst nicht beim Voting gezeigt.", emoji="👎")
 
 class SuggestionForm(ui.Modal):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, vote_db: aiosqlite.Connection, config_db: aiosqlite.Connection):
         super().__init__(title="Vorschlag zum Voting einreichen")
-        self.db = db
+        self.vote_db = vote_db
+        self.config_db = config_db
 
         self.suggestion = ui.TextInput(
             placeholder="Bitte beschreibe deinen Vorschlag so detailliert wie möglich.",
@@ -157,7 +157,7 @@ class SuggestionForm(ui.Modal):
         )
 
         self.text_wrapper = ui.Label(
-            text="Vo drschlag beschreiben",
+            text="Vorschlag beschreiben",
             component=self.suggestion
         )
 
@@ -167,9 +167,6 @@ class SuggestionForm(ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         suggestion = self.suggestion.value
         anonym = self.anonym_new.values[0]
-
-        if not anonym:
-            return await interaction.response.send_message("❌ Du hast keine Auswahl beim 2. Feld getroffen.", ephemeral=True)
 
         embed = discord.Embed(
             title="Neuer Vorschlag",
@@ -189,11 +186,11 @@ class SuggestionForm(ui.Modal):
             value="👍Upvotes: **0**\n👎Downvotes: **0**",
             inline=False
         )
-        config = channels.get_config(interaction.guild_id)
-        voting_channel_id = config.vote_channel_id
+        config = await get_channel_config(self.config_db, interaction.guild.id)
+        voting_channel_id = config["vote_channel_id"]
         channel = interaction.guild.get_channel(voting_channel_id)
         msg = await channel.send(embed=embed)
-        await msg.edit(view=VoteView(self.db))
+        await msg.edit(view=VoteView(self.vote_db))
 
         await interaction.response.send_message(
             f"✅ Dein Vorschlag wurde erfolgreich eingereicht und ist nun zum Voting in {channel.mention} veröffentlicht.", ephemeral=True
@@ -201,40 +198,53 @@ class SuggestionForm(ui.Modal):
 
 
 class ModalButton(ui.Button):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self):
         super().__init__(
             label="Vorschlag einreichen",
             style=discord.ButtonStyle.success,
             custom_id="modal_open",
             emoji="📫"
         )
-        self.db = db
 
     async def callback(self, interaction):
-        await interaction.response.send_modal(SuggestionForm(self.db))
+        db = interaction.client.suggestions_db
+        configdb = interaction.client.configdb
+        await interaction.response.send_modal(SuggestionForm(db, configdb))
 
-
-class ModalButtonView(ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+class SuggPanelLayout(ui.LayoutView):
+    def __init__(self, voting_channel_id: int = None, icon_url: str = None):
         super().__init__(timeout=None)
-        self.add_item(ModalButton(db))
 
+        container = ui.Container()
+        container.add_item(ui.TextDisplay("# 🤔 Vorschlag zum Voting einreichen"))
+        container.add_item(ui.Separator())
+        container.add_item(ui.Section(
+            "Hey! 👋\n"
+            "Du hast Verbesserungswünsche für den Server? Dann drücke unten auf den Button, "
+            "um das Formular zu öffnen und deinen Vorschlag einzureichen!\n\n"
+            f"Anschließend wird dein Vorschlag zu einem Voting in den Kanal <#{voting_channel_id}> gesendet.\n"
+            "Dort können alle Mitglieder deinen Vorschlag ansehen und abstimmen.\n\n"
+            "Sollte er der Community gefallen, sind die Chancen höher, dass er umgesetzt wird. Viel Glück! 🥳", accessory=ui.Thumbnail(media=icon_url)
+        ))
+        container.add_item(ui.Separator())
+        container.add_item(ui.ActionRow(ModalButton()))
+
+        self.add_item(container)
 
 class Panel(commands.Cog):
     def __init__(self, bot):
-        self.bot = bot
+        self.bot: commands.Bot = bot
+        self.vote_db = bot.suggestions_db
+        self.config_db = bot.configdb
 
-    @property
-    def db(self):
-        return self.bot.suggestions_db
 
     async def cog_load(self):
         await self.init_db()
-        self.bot.add_view(ModalButtonView(self.db))
-        self.bot.add_view(VoteView(self.db))
+        self.bot.add_view(SuggPanelLayout(123, self.bot.user.avatar.url))
+        self.bot.add_view(VoteView(self.vote_db))
 
     async def init_db(self):
-        await self.db.execute("""
+        await self.vote_db.execute("""
                               CREATE TABLE IF NOT EXISTS votes (
                                                                    message_id INTEGER,
                                                                    user_id INTEGER,
@@ -242,32 +252,16 @@ class Panel(commands.Cog):
                                                                    PRIMARY KEY (message_id, user_id)
                                   )
                               """)
-        await self.db.commit()
+        await self.vote_db.commit()
 
-    @commands.command(name="panel-suggestion")
-    @commands.has_permissions(administrator=True)
-    async def panel_suggestion(self, ctx):
-        config = channels.get_config(ctx.guild.id)
-        if not 1442240558302236705:
-            return await ctx.send("❌ Fehler: Server wurde nicht richtig konfiguriert (Vote-Channel fehlt)!", delete_after=10)
+async def panel_suggestion(bot, guild: discord.Guild, channel_id: int = None):
+    config = await get_channel_config(bot.configdb, guild.id)
 
-        voting_channel_id = config.vote_channel_id
+    voting_channel_id = config["suggestions_panel_channel_id"]
 
-        embed = discord.Embed(
-            title="Vorschlag zum Voting einreichen",
-            description=(
-                "Hey! 👋\n"
-                "Du hast Verbesserungswünsche für den Server? Dann drücke unten auf den Button, "
-                "um das Formular zu öffnen und deinen Vorschlag einzureichen!\n\n"
-                f"Anschließend wird dein Vorschlag zu einem Voting in den Kanal <#{voting_channel_id}> gesendet.\n"
-                "Dort können alle Mitglieder deinen Vorschlag ansehen und abstimmen.\n\n"
-                "Sollte er der Community gefallen, sind die Chancen höher, dass er umgesetzt wird. Viel Glück! 🥳"
-            ),
-            color=discord.Color.dark_red()
-        )
+    channel = guild.get_channel(channel_id if channel_id else voting_channel_id)
 
-        await ctx.send(embed=embed, view=ModalButtonView(self.db))
-
+    await channel.send(view=SuggPanelLayout(voting_channel_id, channel.guild.icon.url if channel.guild.icon else bot.user.avatar.url))
 
 async def setup(bot):
     await bot.add_cog(Panel(bot))

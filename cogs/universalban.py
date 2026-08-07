@@ -1,12 +1,6 @@
 import discord
 from discord.ext import commands
-import channels
-
-TARGET_GUILDS = [
-    channels.HOUSE_OF_DEMONS.guild_id,
-    channels.INFINITY_EMPIRE.guild_id
-]
-
+from setup_config_db import get_activated_bansync_guilds
 
 class UniversalBan(commands.Cog):
     def __init__(self, bot):
@@ -14,27 +8,30 @@ class UniversalBan(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild, user):
-        if guild.id not in TARGET_GUILDS:
+        target_guilds = await get_activated_bansync_guilds(self.bot.configdb)
+
+        if guild.id not in target_guilds:
             return
 
         ban_embed = discord.Embed(
             title="🔨 Universal-Bann",
-            description="Du wurdest aus dem Server-Netzwerk von House of Demons und Infinity Empire ausgeschlossen.",
+            description="Du wurdest aus dem Server-Netzwerk von House of Demons und anderen Servern ausgeschlossen.",
             color=discord.Color.red()
         )
+
         try:
             await user.send(embed=ban_embed)
         except discord.Forbidden:
             pass
 
-        for guild_id in TARGET_GUILDS:
+        for guild_id in target_guilds:
             if guild_id == guild.id:
                 continue
 
             target_guild = self.bot.get_guild(guild_id)
             if target_guild:
                 try:
-                    await target_guild.ban(user, reason="Globaler Bann-Verbund")
+                    await target_guild.ban(user, reason="Universal-Bann")
                     print(f"User {user.name} auf {target_guild.name} gebannt.")
                 except discord.NotFound:
                     print(f"User auf {target_guild.name} bereits gebannt oder nicht gefunden.")

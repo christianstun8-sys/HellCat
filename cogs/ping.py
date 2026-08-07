@@ -19,7 +19,7 @@ class SystemCommands(commands.Cog):
         db_latency_ms = "Fehler"
 
         try:
-            db: aiosqlite.Connection = getattr(self.bot, 'db', None)
+            db: aiosqlite.Connection = getattr(self.bot, 'configdb', None)
 
             if db:
                 await db.execute("SELECT 1")

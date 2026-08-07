@@ -1,5 +1,6 @@
 discord.py
 aiosqlite
 dotenv
-pillow
 jishaku
+simpleeval
+twitchio
