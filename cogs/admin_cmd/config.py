@@ -245,10 +245,10 @@ class ChannelPicker(discord.ui.ChannelSelect):
         channel_id = int(self.values[0].id)
         channel = interaction.guild.get_channel(channel_id)
 
-        req_voice_channels = [
-            "member_counter_channel_id"
+        req_forum_channels = [
+            "ban_forum_channel_id"
         ]
-        if self.db_column not in req_voice_channels:
+        if self.db_column not in req_forum_channels:
             if not isinstance(channel, discord.TextChannel):
                 return await interaction.response.send_message(
                     "❌ Bitte wähle einen Textkanal aus!",

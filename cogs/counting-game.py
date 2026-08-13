@@ -69,7 +69,10 @@ class CountingGame(commands.Cog):
             return
 
         config = await get_channel_config(self.config_db, message.guild.id)
-        counting_channel_id = config["counting_channel_id"]
+        try:
+            counting_channel_id = config["counting_channel_id"]
+        except TypeError:
+            counting_channel_id = None
 
         if message.channel.id == counting_channel_id:
             calculation = True
