@@ -100,7 +100,7 @@ class CountingGame(commands.Cog):
             if calculation == True:
                 try:
                     if "`" in content:
-                        match = re.search(r"`(.*?)`", content, re.DOTALL)
+                        match = re.search(r"^`(.+)`$", content.strip())
                         if match:
                             expression = match.group(1).strip()
                             result = simple_eval(expression)
