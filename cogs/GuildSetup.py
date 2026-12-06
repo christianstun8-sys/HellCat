@@ -1,8 +1,21 @@
+import re
 import discord
 from discord.ext import commands
 from setup_config_db import get_channel_config, get_category_config
 from cogs.suggestions import panel_suggestion
 from cogs.Ticket import ticketpanel
+
+
+def _normalize_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9\-]", "", name.lower())
+
+
+def _find_by_name(channels, name: str):
+    target = _normalize_name(name)
+    for channel in channels:
+        if channel.name.lower() == name.lower() or _normalize_name(channel.name) == target:
+            return channel
+    return None
 
 channel_names = {
     "vote_channel_id": "👍|Voting",
@@ -23,42 +36,48 @@ category_names = {
 class SetupGuildOnJoin(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.configdb = bot.configdb
-        self.countingdb = bot.counting_db
-        self.leveldb = bot.level_db
+        self.db_pool = bot.db_pool
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild):
-        print("OnGuildJoin fired")
+        async with self.db_pool.acquire() as db:
+            async with db.cursor() as cur:
+                await cur.execute("INSERT IGNORE INTO channels (guild_id) VALUES (%s)", (guild.id,))
+                await cur.execute("INSERT IGNORE INTO roles (guild_id) VALUES (%s)", (guild.id,))
+                await cur.execute("INSERT IGNORE INTO bansync_config (guild_id, activated) VALUES (%s, %s)", (guild.id, 1))
+                await cur.execute("INSERT IGNORE INTO counting (server_id) VALUES (%s)", guild.id)
+                await db.commit()
 
-        await self.configdb.execute("INSERT OR IGNORE INTO channels (guild_id) VALUES (?)", (guild.id,))
-        await self.configdb.execute("INSERT OR IGNORE INTO roles (guild_id) VALUES (?)", (guild.id,))
-        await self.configdb.execute("INSERT OR IGNORE INTO bansync_config (guild_id, activated) VALUES (?, ?)", (guild.id, 1))
-        await self.configdb.commit()
-
-        channel_config = await get_channel_config(self.configdb, guild.id)
+        async with self.db_pool.acquire() as db:
+            channel_config = await get_channel_config(db, guild.id)
         for id, name in channel_names.items():
             try:
                 val = channel_config[id] if channel_config else None
                 if val is not None and val != 0:
                     continue
 
-                if id == "ban_forum_channel_id":
-                    channel = await guild.create_forum(
-                        name,
-                        reason="Automatisches Guild-Setup."
-                    )
+                existing = _find_by_name(guild.channels, name)
+                if existing is None:
+                    if id == "ban_forum_channel_id":
+                        channel = await guild.create_forum(
+                            name,
+                            reason="Automatisches Guild-Setup."
+                        )
+                    else:
+                        channel = await guild.create_text_channel(
+                            name,
+                            reason="Automatisches Guild-Setup."
+                        )
+
+                    await channel.set_permissions(guild.default_role, overwrite=discord.PermissionOverwrite(view_channel=False))
                 else:
-                    channel = await guild.create_text_channel(
-                        name,
-                        reason="Automatisches Guild-Setup."
-                    )
+                    channel = existing
 
-                await channel.set_permissions(guild.default_role, overwrite=discord.PermissionOverwrite(view_channel=False))
-
-                query = f"UPDATE channels SET {id} = ? WHERE guild_id = ?"
-                await self.configdb.execute(query, (channel.id, guild.id))
-                await self.configdb.commit()
+                query = f"UPDATE channels SET {id} = %s WHERE guild_id = %s"
+                async with self.db_pool.acquire() as db:
+                    async with db.cursor() as cur:
+                        await cur.execute(query, (channel.id, guild.id))
+                        await db.commit()
 
                 if id == "suggestions_panel_channel_id":
                     await panel_suggestion(self.bot, guild, channel.id)
@@ -67,25 +86,35 @@ class SetupGuildOnJoin(commands.Cog):
             except Exception as e:
                 print(f"Fehler bei Kanal {id}: {e}")
 
-        await self.configdb.execute("INSERT OR IGNORE INTO categories (guild_id) VALUES (?)", (guild.id,))
-        await self.configdb.commit()
+        async with self.db_pool.acquire() as db:
+            async with db.cursor() as cur:
+                await cur.execute("INSERT IGNORE INTO categories (guild_id) VALUES (%s)", (guild.id,))
+                await db.commit()
 
-        cat_config = await get_category_config(self.configdb, guild.id)
+        async with self.db_pool.acquire() as db:
+            cat_config = await get_category_config(db, guild.id)
         for id, name in category_names.items():
             try:
                 val = cat_config[id] if cat_config else None
                 if val is not None and val != 0:
                     continue
 
-                cat = await guild.create_category(
-                    name,
-                    reason="Automatisches Guild-Setup."
-                )
-                await cat.set_permissions(guild.default_role, overwrite=discord.PermissionOverwrite(view_channel=False))
+                existing_cat = _find_by_name(guild.categories, name)
+                if existing_cat is None:
+                    cat = await guild.create_category(
+                        name,
+                        reason="Automatisches Guild-Setup."
+                    )
+                    await cat.set_permissions(guild.default_role, overwrite=discord.PermissionOverwrite(view_channel=False))
+                else:
+                    cat = existing_cat
 
-                query = f"UPDATE categories SET {id} = ? WHERE guild_id = ?"
-                await self.configdb.execute(query, (cat.id, guild.id))
-                await self.configdb.commit()
+                query = f"UPDATE categories SET {id} = %s WHERE guild_id = %s"
+                async with self.db_pool.acquire() as db:
+                    async with db.cursor() as cur:
+                        await cur.execute(query, (cat.id, guild.id))
+                        await db.commit()
+
             except Exception as e:
                 print(f"Fehler bei Kategorie {id}: {e}")
 
@@ -100,20 +129,26 @@ class SetupGuildOnJoin(commands.Cog):
             "bansync_config",
             "twitch_streamers"
         ]
-        for table in tables_config:
-            await self.configdb.execute(f"DELETE FROM {table} WHERE guild_id = ?", (guild.id,))
-        await self.configdb.commit()
+        async with self.db_pool.acquire() as db:
+            async with db.cursor() as cur:
+                for table in tables_config:
+                    await cur.execute(f"DELETE FROM {table} WHERE guild_id = %s", (guild.id,))
+                await db.commit()
 
         tables_counting = [
-            "counting",
-            "stats"
+            ("counting", "server_id"),
+            ("stats", "server_id")
         ]
-        for table in tables_counting:
-            await self.countingdb.execute(f"DELETE FROM {table} WHERE guild_id = ?", (guild.id,))
-        await self.countingdb.commit()
+        async with self.db_pool.acquire() as db:
+            async with db.cursor() as cur:
+                for table, column in tables_counting:
+                    await cur.execute(f"DELETE FROM {table} WHERE {column} = %s", (guild.id,))
+                await db.commit()
 
-        await self.leveldb.execute("DELETE FROM levels WHERE guild_id = ?", (guild.id,))
-        await self.leveldb.commit()
+        async with self.db_pool.acquire() as db:
+            async with db.cursor() as cur:
+                await cur.execute("DELETE FROM levels WHERE guild_id = %s", (guild.id,))
+                await db.commit()
 
 
 async def setup(bot):

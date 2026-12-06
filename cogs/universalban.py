@@ -8,7 +8,8 @@ class UniversalBan(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_ban(self, guild, user):
-        target_guilds = await get_activated_bansync_guilds(self.bot.configdb)
+        async with self.bot.db_pool.acquire() as conn:
+            target_guilds = await get_activated_bansync_guilds(conn)
 
         if guild.id not in target_guilds:
             return

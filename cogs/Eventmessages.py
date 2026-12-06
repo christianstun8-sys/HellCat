@@ -26,7 +26,17 @@ class WelcomeMessage(commands.Cog):
             )
 
         wembed.set_thumbnail(url=member.display_avatar.url)
-        await guild.system_channel.send(embed=wembed)
+
+        system_channel = guild.system_channel
+        bot_member = guild.get_member(self.bot.user.id)
+        if bot_member is None:
+            return
+        if not system_channel.permissions_for(bot_member).send_messages:
+            return
+        try:
+            await system_channel.send(embed=wembed)
+        except discord.Forbidden:
+            pass
 
 
 class ByeMessage(commands.Cog):
@@ -39,33 +49,34 @@ class ByeMessage(commands.Cog):
         if not guild.system_channel:
             return
 
-        try:
-            ban_entry = await guild.fetch_ban(member)
-            reason = ban_entry.reason if ban_entry.reason else "kein Grund angegeben"
 
+        if guild.id == 1181909214537461840:
             bembed = discord.Embed(
-                title="Mitglied gebannt",
-                description=f"Die Person **{member.name}** wurde vom Server gebannt.\n**Grund:** {reason}",
-                color=discord.Color.dark_red()
+                title="Mitglied hat die Hölle verlassen",
+                description=f"{member.name} hat uns allein stehen lassen...",
+                color=discord.Color.red()
             )
-        except discord.NotFound:
-            if guild.id == 1181909214537461840:
-                bembed = discord.Embed(
-                    title="Mitglied hat die Hölle verlassen",
-                    description=f"{member.name} hat uns allein stehen lassen...",
-                    color=discord.Color.red()
-                )
-            else:
-                bembed = discord.Embed(
-                    title="Auf Wiedersehen",
-                    description=f"{member.name} hat den Server verlassen.",
-                    color=discord.Color.light_gray()
-                )
-        except discord.Forbidden:
-            bembed = discord.Embed(description=f"{member.name} hat den Server verlassen.")
+        else:
+            bembed = discord.Embed(
+                title="Auf Wiedersehen",
+                description=f"{member.name} hat den Server verlassen.",
+                color=discord.Color.light_gray()
+            )
 
         bembed.set_thumbnail(url=member.display_avatar.url)
-        await guild.system_channel.send(embed=bembed)
+
+        system_channel = guild.system_channel
+        if system_channel is None:
+            return
+        bot_member = guild.get_member(self.bot.user.id)
+        if bot_member is None:
+            return
+        if not system_channel.permissions_for(bot_member).send_messages:
+            return
+        try:
+            await system_channel.send(embed=bembed)
+        except discord.Forbidden:
+            pass
 
 
 class BoostMessage(commands.Cog):
@@ -91,7 +102,16 @@ class BoostMessage(commands.Cog):
                     color=discord.Color.dark_magenta()
                 )
                 embed.set_thumbnail(url=booster_member.display_avatar.url)
-                await after.system_channel.send(content=f"{booster_member.mention}", embed=embed)
+                system_channel = after.system_channel
+                bot_member = after.get_member(self.bot.user.id)
+                if bot_member is None:
+                    return
+                if not system_channel.permissions_for(bot_member).send_messages:
+                    return
+                try:
+                    await system_channel.send(content=f"{booster_member.mention}", embed=embed)
+                except discord.Forbidden:
+                    pass
 
 async def setup(bot):
     await bot.add_cog(ByeMessage(bot))

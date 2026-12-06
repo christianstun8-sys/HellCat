@@ -1,17 +1,16 @@
 import discord
 import discord.app_commands
 from discord.ext import commands
-import aiosqlite
+import aiomysql
 import asyncio
 import io
 from setup_config_db import get_role_config, get_channel_config, get_category_config
 
-
-# --- HILFSFUNKTIONEN (angepasst auf übergebene DB) ---
-
-async def get_ticket_data(db: aiosqlite.Connection, channel_id: int):
-    async with db.execute("SELECT user_id, status, claimed_by FROM tickets WHERE channel_id = ?", (channel_id,)) as cursor:
-        return await cursor.fetchone()
+async def get_ticket_data(db: aiomysql.Pool, channel_id: int):
+    async with db.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute("SELECT user_id, status, claimed_by FROM tickets WHERE channel_id = %s", (channel_id,))
+            return await cursor.fetchone()
 
 async def create_transcript(channel: discord.TextChannel):
     transcript_text = "-" * 30 + "\n\n"
@@ -32,14 +31,22 @@ async def create_transcript(channel: discord.TextChannel):
     return io.BytesIO(transcript_text.encode('utf-8'))
 
 async def log_to_channel(bot, guild, embed, file=None):
-    config = await get_channel_config(bot.configdb, guild.id)
+    async with bot.db_pool.acquire() as conn:
+        config = await get_channel_config(conn, guild.id)
+    if not config:
+        return
     log_channel_id = config["ticket_log_channel_id"]
+    if not log_channel_id:
+        return
     log_channel = bot.get_channel(log_channel_id)
     if log_channel:
         await log_channel.send(embed=embed, file=file)
 
-async def move_ticket_category(bot: commands.Bot, channel: discord.TextChannel, status: str, claimed_by_id: int = None):
-    config = await get_category_config(bot.configdb, channel.guild.id)
+async def move_ticket_category(bot, channel: discord.TextChannel, status: str, claimed_by_id: int = None):
+    async with bot.db_pool.acquire() as conn:
+        config = await get_category_config(conn, channel.guild.id)
+    if not config:
+        return
     category_id = None
     if status == 'geschlossen':
         category_id = config["closed_tickets_cat_id"]
@@ -76,7 +83,7 @@ class TicketReasonSelect(discord.ui.Select):
             print(e)
 
         try:
-            view = TicketCreateView(interaction.client.ticketdb)
+            view = TicketCreateView(interaction.client.db_pool)
             await view.create_ticket_callback(interaction, selected)
         except Exception as e:
             print(e)
@@ -87,15 +94,20 @@ class TicketReasonView(discord.ui.View):
         self.add_item(TicketReasonSelect())
 
 class ConfirmDeleteView(discord.ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiomysql.Pool):
         super().__init__(timeout=None)
         self.db = db
 
     @discord.ui.button(label="✅ Ja, löschen", style=discord.ButtonStyle.red, custom_id="confirm_delete_button")
     async def confirm_delete_callback(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.manage_messages:
+            return await interaction.response.send_message("⚠️ Du hast nicht die Berechtigung, dieses Ticket zu löschen!", ephemeral=True)
+
         ticket_data = await get_ticket_data(self.db, interaction.channel_id)
         if not ticket_data:
             return await interaction.response.send_message("❌ Dieses Ticket existiert nicht mehr in der Datenbank.", ephemeral=True)
+        if ticket_data["status"] != 'geschlossen':
+            return await interaction.response.send_message("⚠️ Nur geschlossene Tickets können gelöscht werden.", ephemeral=True)
 
         await interaction.response.send_message("Ticket wird in 5 Sekunden gelöscht...", ephemeral=True)
         channel = interaction.channel
@@ -109,8 +121,9 @@ class ConfirmDeleteView(discord.ui.View):
         )
 
         await asyncio.sleep(5)
-        await self.db.execute("DELETE FROM tickets WHERE channel_id = ?", (channel.id,))
-        await self.db.commit()
+        async with self.db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("DELETE FROM tickets WHERE channel_id = %s", (channel.id,))
 
         await log_to_channel(interaction.client, interaction.guild, log_embed, file=file)
         await channel.delete()
@@ -121,7 +134,7 @@ class ConfirmDeleteView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=None)
 
 class ClosedTicketView(discord.ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiomysql.Pool):
         super().__init__(timeout=None)
         self.db = db
 
@@ -135,8 +148,8 @@ class ClosedTicketView(discord.ui.View):
 
         if not ticket_data:
             return await interaction.response.send_message("❌ Fehler: Ticket nicht in der Datenbank gefunden.", ephemeral=True)
-        if ticket_data[1] == 'offen':
-            return await interaction.response.send_message("⚠️ Dieses Ticket ist bereits geöffnet.", ephemeral=True)
+        if ticket_data["status"] != 'geschlossen':
+            return await interaction.response.send_message("⚠️ Nur geschlossene Tickets können wieder geöffnet werden.", ephemeral=True)
 
         overwrites_to_update = {}
         for target, permissions in channel.overwrites.items():
@@ -150,8 +163,9 @@ class ClosedTicketView(discord.ui.View):
         for target, overwrite in overwrites_to_update.items():
             await channel.set_permissions(target, overwrite=overwrite)
 
-        await self.db.execute("UPDATE tickets SET status = ? WHERE channel_id = ?", ('offen', channel.id))
-        await self.db.commit()
+        async with self.db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("UPDATE tickets SET status = %s WHERE channel_id = %s", ('offen', channel.id))
 
         await move_ticket_category(interaction.client, channel, 'offen')
 
@@ -170,6 +184,12 @@ class ClosedTicketView(discord.ui.View):
         if not interaction.user.guild_permissions.manage_messages:
             return await interaction.response.send_message("⚠️ Du hast nicht die Berechtigung, dieses Ticket zu löschen!", ephemeral=True)
 
+        ticket_data = await get_ticket_data(self.db, interaction.channel.id)
+        if not ticket_data:
+            return await interaction.response.send_message("❌ Fehler: Ticket nicht in der Datenbank gefunden.", ephemeral=True)
+        if ticket_data["status"] != 'geschlossen':
+            return await interaction.response.send_message("⚠️ Nur geschlossene Tickets können gelöscht werden.", ephemeral=True)
+
         embed = discord.Embed(
             title="❗ Bist du sicher?",
             description="Diese Aktion kann **nicht** rückgängig gemacht werden. Der Channel wird permanent gelöscht.",
@@ -178,7 +198,7 @@ class ClosedTicketView(discord.ui.View):
         await interaction.response.send_message(embed=embed, view=ConfirmDeleteView(self.db), ephemeral=True)
 
 class OpenTicketView(discord.ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiomysql.Pool):
         super().__init__(timeout=None)
         self.db = db
 
@@ -193,18 +213,21 @@ class OpenTicketView(discord.ui.View):
 
         if not ticket_data:
             return await interaction.followup.send("❌ Fehler: Ticket nicht in der Datenbank gefunden.", ephemeral=True)
-        if ticket_data[1] == 'geschlossen':
-            return await interaction.followup.send("⚠️ Dieses Ticket ist bereits geschlossen.", ephemeral=True)
+        if ticket_data["status"] != 'offen':
+            return await interaction.followup.send("⚠️ Nur offene Tickets können geschlossen werden.", ephemeral=True)
 
-        config = await get_role_config(interaction.client.configdb, interaction.guild_id)
+        async with interaction.client.db_pool.acquire() as conn:
+            config = await get_role_config(conn, interaction.guild_id)
         if not config:
-            return await interaction.response.send_message("❌ Fehler: Konfiguration für diesen Server nicht gefunden.", ephemeral=True)
+            return await interaction.followup.send("❌ Fehler: Konfiguration für diesen Server nicht gefunden.", ephemeral=True)
 
         reason = None
-        async with self.db.execute("SELECT reason FROM tickets WHERE channel_id = ?", (channel.id,)) as cursor:
-            row = await cursor.fetchone()
-            if row:
-                reason = row[0]
+        async with self.db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("SELECT reason FROM tickets WHERE channel_id = %s", (channel.id,))
+                row = await cursor.fetchone()
+                if row:
+                    reason = row["reason"]
 
         role_mapping = {
             "support": [config["supporter_id"], config["moderator_id"]],
@@ -219,7 +242,8 @@ class OpenTicketView(discord.ui.View):
         overwrites_to_update = {}
         for target, permissions in channel.overwrites.items():
             is_allowed_role = isinstance(target, discord.Role) and target.id in allowed_roles
-            is_bot = target.id == interaction.guild.me.id
+            bot_member = interaction.guild.get_member(interaction.client.user.id)
+            is_bot = bot_member is not None and target.id == bot_member.id
 
             if not is_allowed_role and not is_bot and permissions.send_messages:
                 overwrites_to_update[target] = discord.PermissionOverwrite(
@@ -227,7 +251,7 @@ class OpenTicketView(discord.ui.View):
                     read_messages=True,
                     read_message_history=True
                 )
-        user_id = ticket_data[0]
+        user_id = ticket_data["user_id"]
         member = interaction.guild.get_member(user_id)
         if member and member not in overwrites_to_update:
             overwrites_to_update[member] = discord.PermissionOverwrite(
@@ -239,8 +263,9 @@ class OpenTicketView(discord.ui.View):
         for target, overwrite in overwrites_to_update.items():
             await channel.set_permissions(target, overwrite=overwrite)
 
-        await self.db.execute("UPDATE tickets SET status = ?, claimed_by = NULL WHERE channel_id = ?", ('geschlossen', channel.id))
-        await self.db.commit()
+        async with self.db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("UPDATE tickets SET status = %s, claimed_by = NULL WHERE channel_id = %s", ('geschlossen', channel.id))
 
         await move_ticket_category(interaction.client, channel, 'geschlossen')
 
@@ -259,7 +284,7 @@ class OpenTicketView(discord.ui.View):
         await interaction.followup.send(embed=embed, view=ClosedTicketView(self.db))
 
 class TicketClaimView(discord.ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiomysql.Pool):
         super().__init__(timeout=None)
         self.db = db
 
@@ -272,17 +297,18 @@ class TicketClaimView(discord.ui.View):
         if not ticket_data:
             return await interaction.response.send_message("❌ Fehler: Ticket nicht in der Datenbank gefunden.", ephemeral=True)
 
-        if ticket_data[1] != 'offen':
+        if ticket_data["status"] != 'offen':
             return await interaction.response.send_message("⚠️ Nur offene Tickets können geclaimt werden.", ephemeral=True)
         try:
 
-            claimed_by_id = ticket_data[2]
+            claimed_by_id = ticket_data["claimed_by"]
             new_claimed_by_id = None
 
             if claimed_by_id is None:
                 new_claimed_by_id = interaction.user.id
-                await self.db.execute("UPDATE tickets SET claimed_by = ? WHERE channel_id = ?", (new_claimed_by_id, interaction.channel.id))
-                await self.db.commit()
+                async with self.db.acquire() as conn:
+                    async with conn.cursor() as cursor:
+                        await cursor.execute("UPDATE tickets SET claimed_by = %s WHERE channel_id = %s", (new_claimed_by_id, interaction.channel.id))
                 embed = discord.Embed(description=f"{interaction.user.mention} hat dieses Ticket geclaimt.", color=discord.Color.dark_red())
                 await move_ticket_category(interaction.client, interaction.channel, 'offen', claimed_by_id=new_claimed_by_id)
 
@@ -294,8 +320,9 @@ class TicketClaimView(discord.ui.View):
                 await log_to_channel(interaction.client, interaction.guild, log_embed)
 
             elif claimed_by_id == interaction.user.id:
-                await self.db.execute("UPDATE tickets SET claimed_by = NULL WHERE channel_id = ?", (interaction.channel.id,))
-                await self.db.commit()
+                async with self.db.acquire() as conn:
+                    async with conn.cursor() as cursor:
+                        await cursor.execute("UPDATE tickets SET claimed_by = NULL WHERE channel_id = %s", (interaction.channel.id,))
                 embed = discord.Embed(description=f"{interaction.user.mention} hat den Claim für dieses Ticket entfernt.", color=discord.Color.dark_red())
                 await move_ticket_category(interaction.client, interaction.channel, 'offen', claimed_by_id=None)
 
@@ -310,28 +337,30 @@ class TicketClaimView(discord.ui.View):
                 claimer = interaction.guild.get_member(claimed_by_id)
                 return await interaction.response.send_message(f"Dieses Ticket ist bereits von {claimer.mention if claimer else 'einem Teammitglied'} geclaimt.", ephemeral=True)
 
-            await self.db.commit()
             await interaction.response.send_message(embed=embed)
         except Exception as e:
             print(e)
 
 class TicketCreateView(discord.ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, db: aiomysql.Pool):
         super().__init__(timeout=None)
         self.db = db
 
     async def create_ticket_callback(self, interaction: discord.Interaction, reason: str):
 
-        config = await get_role_config(interaction.client.configdb, interaction.guild.id)
-        cat_config = await get_category_config(interaction.client.configdb, interaction.guild.id)
+        async with self.db.acquire() as conn:
+            config = await get_role_config(conn, interaction.guild.id)
+            cat_config = await get_category_config(conn, interaction.guild.id)
         if not config or not cat_config:
             return await interaction.followup.send("Fehler: Konfiguration für diesen Server nicht gefunden.", ephemeral=True)
 
-        async with self.db.execute("SELECT channel_id FROM tickets WHERE user_id = ? AND status = ?", (interaction.user.id, 'offen')) as cursor:
-            existing_ticket = await cursor.fetchone()
+        async with self.db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("SELECT channel_id FROM tickets WHERE user_id = %s AND status = %s", (interaction.user.id, 'offen'))
+                existing_ticket = await cursor.fetchone()
 
         if existing_ticket:
-            return await interaction.followup.send(f"Du hast bereits ein offenes Ticket: <#{existing_ticket[0]}>", ephemeral=True)
+            return await interaction.followup.send(f"Du hast bereits ein offenes Ticket: <#{existing_ticket['channel_id']}>", ephemeral=True)
 
         guild = interaction.guild
         category = guild.get_channel(cat_config["open_tickets_cat_id"])
@@ -352,7 +381,7 @@ class TicketCreateView(discord.ui.View):
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(read_messages=False),
             op: discord.PermissionOverwrite(read_messages=True, send_messages=True),
-            guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+            guild.get_member(interaction.client.user.id) or guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
         }
 
         for role_id in allowed_roles:
@@ -368,11 +397,12 @@ class TicketCreateView(discord.ui.View):
         channel_name = f"{reason}-{safe_name}"
         new_channel = await guild.create_text_channel(name=channel_name, overwrites=overwrites, category=category)
 
-        await self.db.execute(
-            "INSERT INTO tickets (channel_id, user_id, status, reason) VALUES (?, ?, ?, ?)",
-            (new_channel.id, interaction.user.id, 'offen', reason)
-        )
-        await self.db.commit()
+        async with self.db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(
+                    "INSERT INTO tickets (channel_id, user_id, status, reason) VALUES (%s, %s, %s, %s)",
+                    (new_channel.id, interaction.user.id, 'offen', reason)
+                )
 
         reason_title_mapping = {
             "support": "<:supporter:1491055169998291137> Allgemeiner Support",
@@ -448,15 +478,12 @@ class TicketCreateView(discord.ui.View):
         await interaction.followup.send(f"Dein Ticket wurde erstellt: {new_channel.mention}", ephemeral=True)
         await log_to_channel(interaction.client, interaction.guild, log_embed)
 
-# --- COGS ---
-
 class TicketCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.db = bot.ticketdb
+        self.db = bot.db_pool
 
     async def cog_load(self):
-        await self.init_db()
         self.bot.add_view(TicketCreateView(self.db))
         self.bot.add_view(OpenTicketView(self.db))
         self.bot.add_view(ClosedTicketView(self.db))
@@ -464,24 +491,10 @@ class TicketCog(commands.Cog):
         self.bot.add_view(TicketClaimView(self.db))
         self.bot.add_view(TicketLayout())
 
-    async def init_db(self):
-        await self.db.execute(
-            """
-            CREATE TABLE IF NOT EXISTS tickets (
-                                                   channel_id INTEGER PRIMARY KEY,
-                                                   user_id INTEGER NOT NULL,
-                                                   status TEXT NOT NULL,
-                                                   claimed_by INTEGER,
-                                                   reason TEXT
-            )
-            """
-        )
-        await self.db.commit()
-
 class AddMember(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.db = bot.ticketdb
+        self.db = bot.db_pool
 
     @discord.app_commands.command(name="ticket-addmember", description="Fügt einen Benutzer zum aktuellen Ticket hinzu.")
     @discord.app_commands.checks.has_permissions(manage_messages=True)
@@ -490,6 +503,8 @@ class AddMember(commands.Cog):
         ticket_data = await get_ticket_data(self.db, channel.id)
         if not ticket_data:
             return await interaction.response.send_message("❌ Dieser Befehl kann nur in einem registrierten Ticket-Kanal verwendet werden.", ephemeral=True)
+        if ticket_data["status"] != 'offen':
+            return await interaction.response.send_message("⚠️ Mitglieder können nur in offenen Tickets hinzugefügt werden.", ephemeral=True)
 
         overwrites = channel.overwrites_for(member)
         overwrites.read_messages = True
@@ -509,7 +524,7 @@ class AddMember(commands.Cog):
 class RemoveMember(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.db = bot.ticketdb
+        self.db = bot.db_pool
 
     @discord.app_commands.command(name="ticket-removemember", description="Entfernt einen Nutzer aus dem aktuellen Ticket.")
     @discord.app_commands.checks.has_permissions(manage_messages=True)
@@ -518,6 +533,8 @@ class RemoveMember(commands.Cog):
         ticket_data = await get_ticket_data(self.db, channel.id)
         if not ticket_data:
             return await interaction.response.send_message("❌ Dieser Befehl kann nur in einem registrierten Ticket-Kanal verwendet werden.", ephemeral=True)
+        if ticket_data["status"] != 'offen':
+            return await interaction.response.send_message("⚠️ Mitglieder können nur in offenen Tickets entfernt werden.", ephemeral=True)
 
         overwrites = channel.overwrites_for(member)
         overwrites.read_messages = False
@@ -546,7 +563,7 @@ class TicketLayout(discord.ui.LayoutView):
 
         container.add_item(discord.ui.Separator())
 
-        title = discord.ui.TextDisplay("## <:supporter:1491055169998291137> Ticket-Support")
+        title = discord.ui.TextDisplay("## <:zerotwochibi:1329390728299937845>  Ticket-Support")
         container.add_item(title)
         container.add_item(discord.ui.Separator())
 
@@ -573,9 +590,16 @@ class TicketLayout(discord.ui.LayoutView):
 
 async def ticketpanel(bot: commands.Bot, guild, channel: discord.TextChannel = None):
     if channel is None:
-        channel_config = await get_channel_config(bot.configdb, guild.id)
+        async with bot.db_pool.acquire() as conn:
+            channel_config = await get_channel_config(conn, guild.id)
+        if not channel_config:
+            return
         channel_id = channel_config["ticket_panel_channel_id"]
+        if not channel_id:
+            return
         channel = guild.get_channel(channel_id)
+        if channel is None:
+            return
     try:
         await channel.send(view=TicketLayout())
     except discord.Forbidden:

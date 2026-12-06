@@ -2,7 +2,41 @@ from discord import ui
 from discord.ext import commands
 from setup_config_db import get_channel_config
 import discord
+from setup_config_db import get_role_config
 
+class AcceptRulesButton(ui.Button):
+    def __init__(self):
+        super().__init__(style=discord.ButtonStyle.success, label="Regeln akzeptieren!", emoji="👍", custom_id="accept_rules")
+
+    async def callback(self, interaction):
+        db_pool = interaction.client.db_pool
+        async with db_pool.acquire() as db:
+            role_config = await get_role_config(db, interaction.guild.id)
+            member_role_id = role_config["member_id"]
+            role = interaction.guild.get_role(member_role_id)
+            if role is None:
+                return await interaction.response.send_message("🫪 Anscheinend ist da etwas schiefgelaufen. Kontaktiere bitte `_chrxstianst.` oder einen anderen Administrator.", ephemeral=True)
+            else:
+                if role not in interaction.user.roles:
+                    try:
+                        await interaction.user.add_roles(role)
+                        return await interaction.response.send_message("♥️ Danke für's Akzeptieren der Regeln. Du darfst nun auf den Server zugreifen.", ephemeral=True)
+                    except Exception as e:
+                        print("Fehler beim Vergeben der Mitgliedsrolle im Rulepanel: " + e)
+                        return await interaction.response.send_message("🫪 Anscheinend ist da etwas schiefgelaufen. Kontaktiere bitte `_chrxstianst.` oder einen anderen Administrator.", ephemeral=True)
+                else:
+                    return await interaction.response.send_message("🤔 Du hast bereits die Regeln akzeptiert.", ephemeral=True)
+
+class AcceptRulesLayout(ui.LayoutView):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+        self.container = ui.Container()
+        self.container.add_item(ui.TextDisplay("# ✅ Regeln akzeptieren"))
+        self.container.add_item(ui.Separator())
+        self.container.add_item(ui.TextDisplay("Um die Regeln zu akzeptieren, drücke unten auf den Button. Danach erhältst du Zugang zum Server.\n*Funktioniert nicht? Dann kontaktiere bitte `_chrxstianst.`.*"))
+        self.container.add_item(ui.ActionRow(AcceptRulesButton()))
+        self.add_item(self.container)
 
 class AnswerLayoutView(ui.LayoutView):
     def __init__(self, rules: str, rule_title: str):
@@ -113,17 +147,20 @@ class RuleCog(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         self.bot.add_view(RuleLayout())
+        self.bot.add_view(AcceptRulesLayout())
 
 async def setup(bot):
     await bot.add_cog(RuleCog(bot))
 
-async def send_rule_panel(bot: commands.Bot, guild: discord.Guild, channel: discord.TextChannel = None):
+async def send_rule_panel(bot, guild: discord.Guild, channel: discord.TextChannel = None):
     try:
         if channel is None:
-            config = await get_channel_config(bot.configdb, guild.id)
-            channel_id = config["rule_panel_channel_id"]
-            channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+            async with bot.db_pool.acquire() as conn:
+                config = await get_channel_config(conn, guild.id)
+                channel_id = config["rule_panel_channel_id"]
+                channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
 
         await channel.send(view=RuleLayout(guild.icon.url if guild.icon else bot.user.avatar.url))
+        await channel.send(view=AcceptRulesLayout())
     except Exception as e:
         print(e)

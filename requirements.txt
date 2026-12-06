@@ -1,6 +1,6 @@
 discord.py
-aiosqlite
 dotenv
 jishaku
 simpleeval
 twitchio
+aiomysql

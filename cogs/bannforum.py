@@ -2,57 +2,56 @@ import discord
 from discord.ext import commands
 from discord import ui, app_commands
 from datetime import timedelta
-import aiosqlite
 import json
 from setup_config_db import get_channel_config
 import asyncio
+import aiomysql
 
 choice1 = discord.SelectOption(label="⏱️ Timeout", value="choice_to", default=True)
 choice2 = discord.SelectOption(label="🔨 Bann", value="choice_ban")
 
-async def init_db(db=aiosqlite.Connection):
-    await db.execute('''
-                     CREATE TABLE IF NOT EXISTS cases (
-                                                          message_id INTEGER PRIMARY KEY,
-                                                          moderator_id INTEGER,
-                                                          reason TEXT,
-                                                          duration TEXT,
-                                                          image_urls TEXT
-                     )
-                     ''')
-    await db.commit()
+async def save_case(msg_id, mod_id, reason, duration, images, pool: aiomysql.Pool):
+    async with pool.acquire() as db:
+        async with db.cursor() as cursor:
+            await cursor.execute(
+                "INSERT INTO cases VALUES (%s, %s, %s, %s, %s)",
+                (msg_id, mod_id, reason, duration, json.dumps(images))
+            )
+            await db.commit()
 
-async def save_case(msg_id, mod_id, reason, duration, images, db=aiosqlite.Connection):
-    await db.execute(
-        "INSERT INTO cases VALUES (?, ?, ?, ?, ?)",
-        (msg_id, mod_id, reason, duration, json.dumps(images))
-    )
-    await db.commit()
+async def get_case(msg_id, pool: aiomysql.Pool):
+    async with pool.acquire() as db:
+        async with db.cursor() as cursor:
+            await cursor.execute("SELECT * FROM cases WHERE message_id = %s", (msg_id,))
+            return await cursor.fetchone()
 
-async def get_case(msg_id, db=aiosqlite.Connection):
-    async with db.execute("SELECT * FROM cases WHERE message_id = ?", (msg_id,)) as cursor:
-        return await cursor.fetchone()
-
-async def update_case_images(msg_id, images, db=aiosqlite.Connection):
-    await db.execute("UPDATE cases SET image_urls = ? WHERE message_id = ?", (json.dumps(images), msg_id))
-    await db.commit()
+async def update_case_images(msg_id, images, pool: aiomysql.Pool):
+    async with pool.acquire() as db:
+        async with db.cursor() as cur:
+            await cur.execute("UPDATE cases SET image_urls = %s WHERE message_id = %s", (json.dumps(images), msg_id))
+            await db.commit()
 
 
 class AddProofButton(ui.Button):
-    def __init__(self):
+    def __init__(self, pool: aiomysql.Pool):
         super().__init__(
             label="Beweise hinzufügen",
             style=discord.ButtonStyle.blurple,
             custom_id="add_proof_static",
             emoji="↗️"
         )
+        self.pool = pool
 
     async def callback(self, interaction: discord.Interaction):
         view: PunishmentLayout = self.view
+        db_pool = self.pool or interaction.client.db_pool
 
-        data = await get_case(interaction.message.id, interaction.client.banforum_db)
+        data = await get_case(interaction.message.id, db_pool)
         if data:
-            _, view.moderator_id, view.reason, view.duration, img_json = data
+            view.moderator_id = data["moderator_id"]
+            view.reason = data["reason"]
+            view.duration = data["duration"]
+            img_json = data["image_urls"]
             view.image_urls = json.loads(img_json)
         else:
             return await interaction.response.send_message("❌ Fehler: Fall nicht in DB gefunden.", ephemeral=True)
@@ -79,20 +78,21 @@ class UploadModal(ui.Modal, title="Beweis hochladen"):
 
         self.parent_view.image_urls.extend(new_urls)
 
-        await update_case_images(self.message_id, self.parent_view.image_urls, interaction.client.banforum_db)
+        await update_case_images(self.message_id, self.parent_view.image_urls, interaction.client.db_pool)
 
         self.parent_view.build_layout()
         await interaction.response.edit_message(view=self.parent_view)
 
 
 class PunishmentLayout(ui.LayoutView):
-    def __init__(self, moderator_id=None, reason=None, duration=None, image_urls=None):
+    def __init__(self, moderator_id=None, reason=None, duration=None, image_urls=None, db_pool: aiomysql.Pool = None):
         super().__init__(timeout=None)
         self.moderator_id = moderator_id
         self.reason = reason
         self.duration = duration
+        self.db_pool = db_pool
         self.image_urls = image_urls if image_urls else []
-        if all([moderator_id, reason, duration]) is not None:
+        if all([moderator_id, reason, duration]):
             self.build_layout()
 
     def build_layout(self):
@@ -121,7 +121,7 @@ class PunishmentLayout(ui.LayoutView):
         container.add_item(ui.TextDisplay("-# Zum Anhängen von Fotos den Button nutzen."))
 
         row = ui.ActionRow()
-        row.add_item(AddProofButton())
+        row.add_item(AddProofButton(self.db_pool))
         container.add_item(row)
 
         self.add_item(container)
@@ -200,10 +200,11 @@ class TimeoutModal(ui.Modal, title='Mitglied sanktionieren'):
                     layout = PunishmentLayout(
                         moderator_id=interaction.user.id,
                         reason=self.reason.value,
-                        duration=duration_text
+                        duration=duration_text,
+                        db_pool=interaction.client.db_pool
                     )
 
-                    await save_case(starter_message.id, interaction.user.id, self.reason.value, duration_text, [], interaction.client.banforum_db)
+                    await save_case(starter_message.id, interaction.user.id, self.reason.value, duration_text, [], interaction.client.db_pool)
 
                     await asyncio.sleep(1.0)
                     await starter_message.edit(content=None, view=layout)
@@ -221,17 +222,23 @@ class ModTools(commands.Cog):
         self.bot.tree.add_command(self.ctx_menu)
 
     async def cog_load(self):
-        await init_db(self.bot.banforum_db)
+        async with self.bot.db_pool.acquire() as db:
+            async with db.cursor() as cur:
+                await cur.execute("SELECT message_id, moderator_id, reason, duration, image_urls FROM cases")
+                rows = await cur.fetchall()
 
-        async with self.bot.banforum_db.execute("SELECT message_id, moderator_id, reason, duration, image_urls FROM cases") as cursor:
-            rows = await cursor.fetchall()
-
-        for msg_id, mod_id, reason, duration, img_json in rows:
+        for case in rows:
+            msg_id = case["message_id"]
+            mod_id = case["moderator_id"]
+            reason = case["reason"]
+            duration = case["duration"]
+            img_json = case["image_urls"]
             view = PunishmentLayout(
                 moderator_id=mod_id,
                 reason=reason,
                 duration=duration,
-                image_urls=json.loads(img_json)
+                image_urls=json.loads(img_json),
+                db_pool=self.bot.db_pool
             )
 
             self.bot.add_view(view, message_id=msg_id)
@@ -246,7 +253,8 @@ class ModTools(commands.Cog):
         if member.id == interaction.user.id or member.bot:
             return await interaction.response.send_message("🧐 Diese Aktion ist bei diesem User nicht möglich.", ephemeral=True)
 
-        config = await get_channel_config(interaction.client.configdb, interaction.guild.id)
+        async with interaction.client.db_pool.acquire() as conn:
+            config = await get_channel_config(conn, interaction.guild.id)
 
         forum_id = config["ban_forum_channel_id"]
         is_admin = interaction.user.guild_permissions.administrator

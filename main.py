@@ -3,10 +3,9 @@ import discord
 from discord.ext import commands
 import dotenv
 import logging
-import aiosqlite
 from twitchio.ext import commands as twitch_commands
+import aiomysql
 
-from setup_config_db import config_setup_db
 
 # --- Beta Config ---
 beta = False
@@ -18,6 +17,7 @@ crashed = False
 
 if debug:
     logging.getLogger("discord").setLevel(logging.DEBUG)
+    logging.getLogger("discord.http").setLevel(logging.DEBUG)
 else:
     logging.getLogger("discord").setLevel(logging.WARNING)
 
@@ -36,34 +36,30 @@ class HellCat(commands.Bot):
     def __init__(self):
         async def dynamic_prefix(bot, message):
             prefixes = ["h!"]
-            if await bot.is_owner(message.author):
+            if await bot.is_owner(message.author) and beta:
                 prefixes.append("hdev!")
             return prefixes
-        self.level_db = None
-        self.suggestions_db = None
-        self.ticketdb = None
-        self.counting_db = None
-        self.application_db = None
-        self.banforum_db = None
-        self.configdb = None
+        self.db_pool: aiomysql.Pool | None = None
 
         super().__init__(command_prefix=dynamic_prefix, intents=intents)
         self.twitch_bot = Twitchbot()
         os.makedirs("cogs", exist_ok=True)
-        os.makedirs("databases", exist_ok=True)
         os.makedirs("data", exist_ok=True)
 
     async def setup_hook(self):
-        self.level_db = await aiosqlite.connect("databases/levels.db")
-        self.suggestions_db = await aiosqlite.connect("databases/suggestions.db")
-        self.ticketdb = await aiosqlite.connect("databases/tickets.db")
-        self.counting_db = await aiosqlite.connect("databases/counting.db")
-        self.application_db = await aiosqlite.connect("databases/applications.db")
-        self.banforum_db = await aiosqlite.connect("databases/banforum.db")
-        self.configdb = await aiosqlite.connect("databases/config.db")
+        self.tree.on_error = self.on_app_command_error
+        self.db_pool = await aiomysql.create_pool(
+            host=os.getenv("MYSQL_HOST", "localhost"),
+            port=int(os.getenv("MYSQL_PORT", 3306)),
+            user=os.getenv("MYSQL_USER"),
+            password=os.getenv("MYSQL_PASSWORD"),
+            db=os.getenv("MYSQL_DATABASE"),
+            autocommit=True,
+            minsize=1,
+            maxsize=10,
+            cursorclass=aiomysql.DictCursor
+        )
         self.loop.create_task(self.twitch_bot.start(token=os.getenv("ACCESS_TOKEN")))
-
-        await config_setup_db(self.configdb)
 
         done = True
         print("Starte Cogs-Ladevorgang...")
@@ -87,14 +83,41 @@ class HellCat(commands.Bot):
         except Exception as e:
             print(f"Fehler beim Laden von Jishaku: {e}")
 
-#        if beta:
-#            synced = await self.tree.sync()
-#            print(f"[BETA] Erfolgreich {len(synced)} Slash-Befehle synchronisiert")
+        if debug:
+            synced = await self.tree.sync()
+            print(f"[BETA] Erfolgreich {len(synced)} Slash-Befehle synchronisiert")
+
+
 
     async def on_ready(self):
         await self.change_presence(activity=discord.Activity(type=discord.ActivityType.playing, name="Macht die Hölle heiß! 😈🔥"))
         print(f"Bot eingeloggt als {self.user}")
         print("------------------------------")
+
+    async def on_command_error(self, ctx, error):
+        if isinstance(error, commands.CommandNotFound):
+            return
+        logging.getLogger("discord").error("Fehler in Prefix-Command '%s':", ctx.command, exc_info=error)
+
+    async def on_app_command_error(self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError):
+        logging.getLogger("discord").error(
+            "Fehler in Slash-Command '%s' (User: %s, Guild: %s):",
+            interaction.command and interaction.command.qualified_name,
+            interaction.user,
+            interaction.guild_id,
+            exc_info=error.original if isinstance(error, discord.app_commands.CommandInvokeError) else error,
+        )
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.send_message("❌ Ein interner Fehler ist aufgetreten.", ephemeral=True)
+            except Exception:
+                pass
+
+    async def close(self):
+        if self.db_pool:
+            self.db_pool.close()
+            await self.db_pool.wait_closed()
+        await super().close()
 
 class Twitchbot(twitch_commands.Bot):
     def __init__(self):

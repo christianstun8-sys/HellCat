@@ -1,33 +1,38 @@
-import aiosqlite
+import aiomysql
 import discord
 from discord import Interaction
 from discord.ext import commands
 from cogs.Ticket import ticketpanel
-from cogs.LoadTwitchSubs import load_sub
 from cogs.rulepanel import send_rule_panel
 from cogs.suggestions import panel_suggestion
 import twitchio
 
-async def add_streamer(twitch_uid: str, guild_id: int, db: aiosqlite.Connection, twitch_client: twitchio.Client):
-    async with db.execute("""SELECT 1 FROM twitch_streamers WHERE guild_id = ? AND twitch_id = ?""", (guild_id, twitch_uid)) as cursor:
-        exists = await cursor.fetchone()
+async def add_streamer(twitch_uid: str, guild_id: int, db: aiomysql.Pool, twitch_client: twitchio.Client):
+    async with db.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute("""SELECT 1 FROM twitch_streamers WHERE guild_id = %s AND twitch_id = %s""", (guild_id, twitch_uid))
+            exists = await cursor.fetchone()
 
     if exists:
         return False
     else:
-        await db.execute("""INSERT INTO twitch_streamers(guild_id, twitch_id) VALUES (?, ?)""", (guild_id, twitch_uid))
-        await db.commit()
-        await load_sub(twitch_uid, twitch_client)
+        async with db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("""INSERT INTO twitch_streamers(guild_id, twitch_id) VALUES (%s, %s)""", (guild_id, twitch_uid))
         return True
 
-async def remove_streamer(twitch_uid: str, guild_id: int, db: aiosqlite.Connection):
-    async with db.execute("""SELECT 1 FROM twitch_streamers WHERE guild_id = ? AND twitch_id = ?""", (guild_id, twitch_uid)) as cursor:
-        exists = await cursor.fetchone()
+async def remove_streamer(twitch_uid: str, guild_id: int, db: aiomysql.Pool):
+    async with db.acquire() as conn:
+        async with conn.cursor() as cursor:
+            await cursor.execute("""SELECT 1 FROM twitch_streamers WHERE guild_id = %s AND twitch_id = %s""", (guild_id, twitch_uid))
+            exists = await cursor.fetchone()
 
     if not exists:
         return False
     else:
-        await db.execute("""DELETE FROM twitch_streamers WHERE guild_id = ? AND twitch_id = ?""", (guild_id, twitch_uid))
+        async with db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("""DELETE FROM twitch_streamers WHERE guild_id = %s AND twitch_id = %s""", (guild_id, twitch_uid))
         return True
 
 def can_manage_role(bot_member: discord.Member, target_role: discord.Role) -> bool:
@@ -108,7 +113,7 @@ class TwitchStreamerAddButton(discord.ui.View):
 
     @discord.ui.button(label="Ja, hinzufügen!", style=discord.ButtonStyle.success, emoji="✅")
     async def add_streamer_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        worked = await add_streamer(self.twitch_id, interaction.guild.id, interaction.client.configdb, interaction.client.twitch_bot)
+        worked = await add_streamer(self.twitch_id, interaction.guild.id, interaction.client.db_pool, interaction.client.twitch_bot)
         if worked:
             await interaction.response.send_message(f"✅ Der Streamer-Account wurde erfolgreich zu den Alerts hinzugefügt. Denke daran, den Alert-Kanal mit `h!admin config channels` zu setzen, falls noch nicht geschehen.", ephemeral=True)
             await interaction.edit_original_response(view=None)
@@ -180,7 +185,7 @@ class RolePicker(discord.ui.RoleSelect):
 
     async def callback(self, interaction: discord.Interaction):
         role = self.values[0]
-        db = interaction.client.configdb
+        db = interaction.client.db_pool
 
         ignore_perms = [
             "sub_id",
@@ -193,9 +198,10 @@ class RolePicker(discord.ui.RoleSelect):
                     ephemeral=True
                 )
 
-        query = f"UPDATE roles SET {self.db_column} = ? WHERE guild_id = ?"
-        await db.execute(query, (role.id, interaction.guild.id))
-        await db.commit()
+        query = f"UPDATE roles SET {self.db_column} = %s WHERE guild_id = %s"
+        async with db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(query, (role.id, interaction.guild.id))
 
         await interaction.response.send_message(
             f"✅ Die Rolle für **{self.display_name}** wurde auf {role.mention} gesetzt.",
@@ -255,7 +261,7 @@ class ChannelPicker(discord.ui.ChannelSelect):
                     ephemeral=True
                 )
 
-        db = interaction.client.configdb
+        db = interaction.client.db_pool
 
         if not can_manage_channel(interaction.guild.me, channel):
             return await interaction.response.send_message(
@@ -263,9 +269,10 @@ class ChannelPicker(discord.ui.ChannelSelect):
                 ephemeral=True
             )
 
-        query = f"UPDATE channels SET {self.db_column} = ? WHERE guild_id = ?"
-        await db.execute(query, (channel.id, interaction.guild.id))
-        await db.commit()
+        query = f"UPDATE channels SET {self.db_column} = %s WHERE guild_id = %s"
+        async with db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(query, (channel.id, interaction.guild.id))
 
         await interaction.response.send_message(
             f"✅ Der Kanal für **{self.display_name}** wurde auf {channel.mention} gesetzt.",
@@ -336,10 +343,11 @@ class CategoryPicker(discord.ui.Modal):
         if not can_manage_category(interaction.guild.me, cat):
             return await interaction.response.send_message(f"❌ Ich kann in der Kategorie keine Kanäle verwalten oder Nachrichten senden. Überprüfe meine Rechte.", ephemeral=True)
 
-        db = interaction.client.configdb
-        query = f"UPDATE categories SET {self.db_column} = ? WHERE guild_id = ?"
-        await db.execute(query, (cat.id, interaction.guild.id))
-        await db.commit()
+        db = interaction.client.db_pool
+        query = f"UPDATE categories SET {self.db_column} = %s WHERE guild_id = %s"
+        async with db.acquire() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute(query, (cat.id, interaction.guild.id))
 
         await interaction.response.send_message(f"✅ Die Kategorie für {self.display_name} wurde auf die ID {id} gesetzt!", ephemeral=True)
 

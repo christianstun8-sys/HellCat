@@ -1,13 +1,13 @@
 import discord
 from discord.ext import commands
 from discord import ui
-import aiosqlite
+import aiomysql
 import time
 from setup_config_db import get_channel_config
 
 vote_cooldowns = {}
 
-async def update_vote(interaction: discord.Interaction, message_id: int, new_vote: int, db: aiosqlite.Connection):
+async def update_vote(interaction: discord.Interaction, message_id: int, new_vote: int, pool: aiomysql.Pool):
     uid = interaction.user.id
     now = time.time()
 
@@ -20,25 +20,32 @@ async def update_vote(interaction: discord.Interaction, message_id: int, new_vot
 
     vote_cooldowns[uid] = now
 
-    if new_vote == 0:
-        await db.execute(
-            "DELETE FROM votes WHERE message_id=? AND user_id=?",
-            (message_id, uid)
-        )
-    else:
-        await db.execute("""
-                         INSERT INTO votes (message_id, user_id, vote)
-                         VALUES (?, ?, ?)
-                             ON CONFLICT(message_id, user_id)
-                         DO UPDATE SET vote=excluded.vote
-                         """, (message_id, uid, new_vote))
+    async with pool.acquire() as db:
+        async with db.cursor() as cursor:
+            if new_vote == 0:
+                await cursor.execute(
+                    "DELETE FROM votes WHERE message_id = %s AND user_id = %s",
+                    (message_id, uid)
+                )
+            else:
+                await cursor.execute(
+                    """
+                    INSERT INTO votes (message_id, user_id, vote)
+                    VALUES (%s, %s, %s)
+                    ON DUPLICATE KEY UPDATE vote = VALUES(vote)
+                    """,
+                    (message_id, uid, new_vote)
+                )
+            await db.commit()
 
-    await db.commit()
+            await cursor.execute(
+                "SELECT vote FROM votes WHERE message_id = %s",
+                (message_id,)
+            )
+            rows = await cursor.fetchall()
 
-    async with db.execute("SELECT vote FROM votes WHERE message_id=?", (message_id,)) as cursor:
-        rows = await cursor.fetchall()
-        upvotes = sum(1 for r in rows if r[0] == 1)
-        downvotes = sum(1 for r in rows if r[0] == -1)
+    upvotes = sum(1 for r in rows if r["vote"] == 1)
+    downvotes = sum(1 for r in rows if r["vote"] == -1)
 
     embed = interaction.message.embeds[0]
     embed.set_field_at(
@@ -52,43 +59,38 @@ async def update_vote(interaction: discord.Interaction, message_id: int, new_vot
     await interaction.response.send_message("Deine Stimme wurde gespeichert!", ephemeral=True)
 
 
-
-
 class UpvoteButton(ui.Button):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, pool: aiomysql.Pool):
         super().__init__(label="⬆️ Upvote", style=discord.ButtonStyle.success, custom_id="vote_up")
-        self.db = db
+        self.pool = pool
 
-    async def callback(self, interaction):
-        message_id = interaction.message.id
-        await update_vote(interaction, message_id, 1, self.db)
+    async def callback(self, interaction: discord.Interaction):
+        await update_vote(interaction, interaction.message.id, 1, self.pool)
 
 
 class RemoveVoteButton(ui.Button):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, pool: aiomysql.Pool):
         super().__init__(label="🤷 Vote entfernen", style=discord.ButtonStyle.secondary, custom_id="vote_remove")
-        self.db = db
+        self.pool = pool
 
-    async def callback(self, interaction):
-        message_id = interaction.message.id
-        await update_vote(interaction, message_id, 0, self.db)
+    async def callback(self, interaction: discord.Interaction):
+        await update_vote(interaction, interaction.message.id, 0, self.pool)
 
 
 class DownvoteButton(ui.Button):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, pool: aiomysql.Pool):
         super().__init__(label="⬇️ Downvote", style=discord.ButtonStyle.danger, custom_id="vote_down")
-        self.db = db
+        self.pool = pool
 
-    async def callback(self, interaction):
-        message_id = interaction.message.id
-        await update_vote(interaction, message_id, -1, self.db)
+    async def callback(self, interaction: discord.Interaction):
+        await update_vote(interaction, interaction.message.id, -1, self.pool)
 
 
 class AcceptButton(ui.Button):
     def __init__(self):
         super().__init__(label="✅ Annehmen", style=discord.ButtonStyle.success, custom_id="vote_accept")
 
-    async def callback(self, interaction):
+    async def callback(self, interaction: discord.Interaction):
         if not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message("Keine Berechtigung!", ephemeral=True)
 
@@ -104,7 +106,7 @@ class RejectButton(ui.Button):
     def __init__(self):
         super().__init__(label="❌ Ablehnen", style=discord.ButtonStyle.danger, custom_id="vote_reject")
 
-    async def callback(self, interaction):
+    async def callback(self, interaction: discord.Interaction):
         if not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message("Keine Berechtigung!", ephemeral=True)
 
@@ -117,11 +119,11 @@ class RejectButton(ui.Button):
 
 
 class VoteView(ui.View):
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(self, pool: aiomysql.Pool):
         super().__init__(timeout=None)
-        self.add_item(UpvoteButton(db))
-        self.add_item(RemoveVoteButton(db))
-        self.add_item(DownvoteButton(db))
+        self.add_item(UpvoteButton(pool))
+        self.add_item(RemoveVoteButton(pool))
+        self.add_item(DownvoteButton(pool))
         self.add_item(AcceptButton())
         self.add_item(RejectButton())
 
@@ -129,11 +131,11 @@ class VoteView(ui.View):
 choice1 = discord.SelectOption(label="Ja", value="Du wirst beim Voting gezeigt.", emoji="👍", default=True)
 choice2 = discord.SelectOption(label="Nein", value="Du wirst nicht beim Voting gezeigt.", emoji="👎")
 
+
 class SuggestionForm(ui.Modal):
-    def __init__(self, vote_db: aiosqlite.Connection, config_db: aiosqlite.Connection):
+    def __init__(self, pool: aiomysql.Pool):
         super().__init__(title="Vorschlag zum Voting einreichen")
-        self.vote_db = vote_db
-        self.config_db = config_db
+        self.pool = pool
 
         self.suggestion = ui.TextInput(
             placeholder="Bitte beschreibe deinen Vorschlag so detailliert wie möglich.",
@@ -145,21 +147,11 @@ class SuggestionForm(ui.Modal):
             placeholder="Wähle aus...",
             max_values=1,
             required=True,
-            options=[
-                choice1,
-                choice2
-            ]
+            options=[choice1, choice2]
         )
 
-        self.select_wrapper = ui.Label(
-            text="Name anzeigen?",
-            component=self.anonym_new
-        )
-
-        self.text_wrapper = ui.Label(
-            text="Vorschlag beschreiben",
-            component=self.suggestion
-        )
+        self.select_wrapper = ui.Label(text="Name anzeigen?", component=self.anonym_new)
+        self.text_wrapper = ui.Label(text="Vorschlag beschreiben", component=self.suggestion)
 
         self.add_item(self.text_wrapper)
         self.add_item(self.select_wrapper)
@@ -177,7 +169,7 @@ class SuggestionForm(ui.Modal):
         if anonym == choice1.value:
             embed.set_author(
                 name=interaction.user.name,
-                icon_url=interaction.user.avatar.url,
+                icon_url=interaction.user.display_avatar.url,
                 url=f"https://discord.com/users/{interaction.user.id}"
             )
 
@@ -186,14 +178,19 @@ class SuggestionForm(ui.Modal):
             value="👍Upvotes: **0**\n👎Downvotes: **0**",
             inline=False
         )
-        config = await get_channel_config(self.config_db, interaction.guild.id)
+
+        async with self.pool.acquire() as db:
+            config = await get_channel_config(db, interaction.guild.id)
+
         voting_channel_id = config["vote_channel_id"]
         channel = interaction.guild.get_channel(voting_channel_id)
+
         msg = await channel.send(embed=embed)
-        await msg.edit(view=VoteView(self.vote_db))
+        await msg.edit(view=VoteView(self.pool))
 
         await interaction.response.send_message(
-            f"✅ Dein Vorschlag wurde erfolgreich eingereicht und ist nun zum Voting in {channel.mention} veröffentlicht.", ephemeral=True
+            f"✅ Dein Vorschlag wurde erfolgreich eingereicht und ist nun zum Voting in {channel.mention} veröffentlicht.",
+            ephemeral=True
         )
 
 
@@ -206,10 +203,9 @@ class ModalButton(ui.Button):
             emoji="📫"
         )
 
-    async def callback(self, interaction):
-        db = interaction.client.suggestions_db
-        configdb = interaction.client.configdb
-        await interaction.response.send_modal(SuggestionForm(db, configdb))
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(SuggestionForm(interaction.client.db_pool))
+
 
 class SuggPanelLayout(ui.LayoutView):
     def __init__(self, voting_channel_id: int = None, icon_url: str = None):
@@ -224,44 +220,34 @@ class SuggPanelLayout(ui.LayoutView):
             "um das Formular zu öffnen und deinen Vorschlag einzureichen!\n\n"
             f"Anschließend wird dein Vorschlag zu einem Voting in den Kanal <#{voting_channel_id}> gesendet.\n"
             "Dort können alle Mitglieder deinen Vorschlag ansehen und abstimmen.\n\n"
-            "Sollte er der Community gefallen, sind die Chancen höher, dass er umgesetzt wird. Viel Glück! 🥳", accessory=ui.Thumbnail(media=icon_url)
+            "Sollte er der Community gefallen, sind die Chancen höher, dass er umgesetzt wird. Viel Glück! 🥳",
+            accessory=ui.Thumbnail(media=icon_url)
         ))
         container.add_item(ui.Separator())
         container.add_item(ui.ActionRow(ModalButton()))
 
         self.add_item(container)
 
+
 class Panel(commands.Cog):
     def __init__(self, bot):
-        self.bot: commands.Bot = bot
-        self.vote_db = bot.suggestions_db
-        self.config_db = bot.configdb
-
+        self.bot = bot
 
     async def cog_load(self):
-        await self.init_db()
-        self.bot.add_view(SuggPanelLayout(123, self.bot.user.avatar.url))
-        self.bot.add_view(VoteView(self.vote_db))
+        self.bot.add_view(SuggPanelLayout(123, self.bot.user.display_avatar.url))
+        self.bot.add_view(VoteView(self.bot.db_pool))
 
-    async def init_db(self):
-        await self.vote_db.execute("""
-                              CREATE TABLE IF NOT EXISTS votes (
-                                                                   message_id INTEGER,
-                                                                   user_id INTEGER,
-                                                                   vote INTEGER,
-                                                                   PRIMARY KEY (message_id, user_id)
-                                  )
-                              """)
-        await self.vote_db.commit()
 
 async def panel_suggestion(bot, guild: discord.Guild, channel_id: int = None):
-    config = await get_channel_config(bot.configdb, guild.id)
+    async with bot.db_pool.acquire() as conn:
+        config = await get_channel_config(conn, guild.id)
 
     voting_channel_id = config["suggestions_panel_channel_id"]
-
     channel = guild.get_channel(channel_id if channel_id else voting_channel_id)
 
-    await channel.send(view=SuggPanelLayout(voting_channel_id, channel.guild.icon.url if channel.guild.icon else bot.user.avatar.url))
+    avatar_url = channel.guild.icon.url if channel.guild.icon else bot.user.display_avatar.url
+    await channel.send(view=SuggPanelLayout(voting_channel_id, avatar_url))
+
 
 async def setup(bot):
     await bot.add_cog(Panel(bot))

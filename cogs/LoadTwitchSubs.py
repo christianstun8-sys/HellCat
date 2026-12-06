@@ -1,66 +1,111 @@
-import twitchio
+import discord
 from discord.ext import commands
-import aiosqlite
+import aiomysql
+import asyncio
+import twitchio
+from setup_config_db import get_channel_config, get_guilds_from_stream_alert
+from cogs.TwitchStreamAlert import TwitchStreamAlertLayout
+
+POLL_INTERVAL = 60
+FALLBACK_AVATAR = "https://img.magnific.com/vektoren-premium/kostenloses-twitch-vektor-logo-twitch-vektor-symbol-logotyp-social-media-symbole_901408-471.jpg"
 
 
-async def load_sub(broadcaster_id: str, client: twitchio.Client):
-    subs = await client.fetch_eventsub_subscriptions(token_for=client.user.id)
-
-    online = False
-    offline = False
-
-    async for sub in subs.subscriptions:
-        if sub.condition.get("broadcaster_user_id") == broadcaster_id:
-            if sub.type == "stream.online":
-                online = True
-            elif sub.type == "stream.offline":
-                offline = True
-
-    if not online:
-        await client.subscribe_websocket(
-            twitchio.eventsub.StreamOnlineSubscription(broadcaster_user_id=broadcaster_id),
-            token_for=client.user.id
-        )
-
-    if not offline:
-        await client.subscribe_websocket(
-            twitchio.eventsub.StreamOfflineSubscription(broadcaster_user_id=broadcaster_id),
-            token_for=client.user.id
-        )
-
-async def get_streamers(db: aiosqlite.Connection):
+async def get_streamers(db: aiomysql.Connection):
     async with db.cursor() as cursor:
         await cursor.execute("SELECT twitch_id FROM twitch_streamers")
         rows = await cursor.fetchall()
-        return [str(row[0]) for row in rows if row[0] is not None]
+        return [str(row["twitch_id"]) for row in rows if row["twitch_id"] is not None]
 
-class LoadTwitchSubsCog(commands.Cog):
+
+class StreamAlertPoller(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.db = bot.db_pool
         self.tw_bot: twitchio.Client = bot.twitch_bot
+        self.online: set[str] = set()
+        self._initialized = False
 
     async def cog_load(self):
-        self.bot.loop.create_task(self.initialize_subscriptions())
+        self.bot.loop.create_task(self._poll_loop())
 
-    async def initialize_subscriptions(self):
+    async def _poll_loop(self):
         await self.tw_bot.wait_until_ready()
+        while True:
+            try:
+                await self._poll_once()
+            except Exception as e:
+                print(f"[FEHLER] Stream-Polling: {e}")
+            await asyncio.sleep(POLL_INTERVAL)
 
-        streamers = await get_streamers(self.bot.configdb)
+    async def _poll_once(self):
+        async with self.db.acquire() as db:
+            streamers = await get_streamers(db)
 
         if not streamers:
-            print("[DEBUG]: Keine Streamer in der Datenbank gefunden.")
+            self.online.clear()
+            self._initialized = True
             return
 
-        for streamer_id in streamers:
-            if not streamer_id.isdigit():
-                print(f"[WARNUNG]: Ungültige Twitch-ID in DB übersprungen: '{streamer_id}'")
+        streams = []
+        for i in range(0, len(streamers), 100):
+            streams.extend(await self.tw_bot.fetch_streams(user_ids=streamers[i:i + 100]))
+
+        live_ids = {str(stream.user.id) for stream in streams}
+
+        if self._initialized:
+            for stream in streams:
+                if str(stream.user.id) not in self.online:
+                    await self._send_alert(stream)
+            for offline_id in self.online - live_ids:
+                print(f"[INFO] Streamer {offline_id} ist offline gegangen.")
+        else:
+            print(f"[INFO] Stream-Polling gestartet: {len(live_ids)} Streamer gerade live.")
+
+        self.online = live_ids
+        self._initialized = True
+
+    async def _send_alert(self, stream: twitchio.Stream):
+        broadcaster_id = str(stream.user.id)
+
+        async with self.db.acquire() as conn:
+            guild_ids = await get_guilds_from_stream_alert(conn, broadcaster_id)
+        if not guild_ids:
+            return
+
+        profile_image_url = None
+        try:
+            route = twitchio.Route("GET", "users", params={"id": broadcaster_id})
+            data = await self.tw_bot._http.request_json(route)
+            users_data = data.get("data", [])
+            if users_data:
+                profile_image_url = users_data[0].get("profile_image_url")
+        except Exception as e:
+            print(f"[FEHLER] Konnte Profilbild für {broadcaster_id} nicht laden: {e}")
+
+        thumbnail_url = f"https://static-cdn.jtvnw.net/previews-ttv/live_user_{stream.user.name}-1280x720.jpg"
+        broadcaster_name = stream.user.name
+        game_name = stream.game_name
+
+        for guild_id in guild_ids:
+            async with self.db.acquire() as conn:
+                config = await get_channel_config(conn, guild_id)
+            if not config:
                 continue
+            channel_id = config["twitch_alerts_channel_id"]
+            if not channel_id:
+                continue
+            channel = self.bot.get_channel(channel_id)
+            if not channel:
+                continue
+            await channel.send(
+                view=TwitchStreamAlertLayout(
+                    broadcaster_name,
+                    thumbnail_url,
+                    profile_image_url if profile_image_url else FALLBACK_AVATAR,
+                    game_name
+                )
+            )
 
-            try:
-                await load_sub(streamer_id, self.tw_bot)
-                print(f"[DEBUG]: Abonnement für ID {streamer_id} aktiv.")
-            except Exception as e:
-                print(f"[FEHLER]: Konnte ID {streamer_id} nicht abonnieren: {e}")
 
-async def setup(bot: commands.Bot):
-    await bot.add_cog(LoadTwitchSubsCog(bot))
+async def setup(bot):
+    await bot.add_cog(StreamAlertPoller(bot))

@@ -1,8 +1,8 @@
 import discord
 from discord.ext import commands, tasks
 from datetime import datetime, timedelta
-from pathlib import Path
 from setup_config_db import get_role_config, get_channel_config
+import aiomysql
 
 class LeaderboardView(discord.ui.View):
     def __init__(self, cog, total_users, interaction, embed_color):
@@ -67,9 +67,7 @@ class RankView(discord.ui.View):
 class Leveling(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db_dir = Path(__file__).parent.parent / "databases"
-        self.db_name = self.db_dir / 'levels.configdb'
-        self.db = bot.level_db
+        self.db: aiomysql.Pool = bot.db_pool
 
         self.MESSAGE_XP = 1
         self.VOICE_XP_PER_MINUTE = 0.5
@@ -78,26 +76,6 @@ class Leveling(commands.Cog):
         self.STREAK_XP_BONUS_MULTIPLIER = 10
 
         self.voice_xp_task.start()
-
-    async def cog_load(self):
-        await self.setup_db()
-
-    async def setup_db(self):
-        await self.db.execute("""
-                              CREATE TABLE IF NOT EXISTS levels (
-                                                                    guild_id INTEGER NOT NULL,
-                                                                    user_id INTEGER NOT NULL,
-                                                                    xp INTEGER DEFAULT 0,
-                                                                    level INTEGER DEFAULT 0,
-                                                                    daily_messages INTEGER DEFAULT 0,
-                                                                    daily_voice_minutes INTEGER DEFAULT 0,
-                                                                    last_update_date TEXT,
-                                                                    current_streak INTEGER DEFAULT 0,
-                                                                    last_streak_date TEXT,
-                                                                    PRIMARY KEY (guild_id, user_id)
-                              )
-                              """)
-        await self.db.commit()
 
     def xp_needed_for_level(self, level):
         return 100 + (level * 50)
@@ -109,31 +87,44 @@ class Leveling(commands.Cog):
         today = datetime.now().strftime('%Y-%m-%d')
         yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
 
-        async with self.db.execute("""
-                                   SELECT xp, level, daily_messages, daily_voice_minutes, last_update_date, current_streak, last_streak_date
-                                   FROM levels WHERE guild_id = ? AND user_id = ?
-                                   """, (guild_id, user_id)) as cursor:
-            row = await cursor.fetchone()
+        async with self.db.acquire() as db:
+            async with db.cursor() as cursor:
+                await cursor.execute("""
+                                     SELECT xp, level, daily_messages, daily_voice_minutes, last_update_date, current_streak, last_streak_date
+                                     FROM levels WHERE guild_id = %s AND user_id = %s
+                                     """, (guild_id, user_id))
+                row = await cursor.fetchone()
 
-        if not row:
-            await self.db.execute("""
-                                  INSERT INTO levels (guild_id, user_id, last_update_date, current_streak, last_streak_date)
-                                  VALUES (?, ?, ?, 0, ?)
-                                  """, (guild_id, user_id, today, yesterday))
-            return 0, 0, 0, 0, 0, yesterday
+                if not row:
+                    await cursor.execute("""
+                                         INSERT IGNORE INTO levels (guild_id, user_id, last_update_date, current_streak, last_streak_date)
+                                         VALUES (%s, %s, %s, 0, %s)
+                                         """, (guild_id, user_id, today, yesterday))
+                    await db.commit()
+                    return 0, 0, 0, 0, 0, yesterday
 
-        xp, level, daily_messages, daily_voice_minutes, last_update_date, current_streak, last_streak_date = row
-        if last_update_date != today:
-            daily_messages, daily_voice_minutes = 0, 0
-            await self.db.execute("""
-                                  UPDATE levels SET daily_messages = 0, daily_voice_minutes = 0, last_update_date = ?
-                                  WHERE guild_id = ? AND user_id = ?
-                                  """, (today, guild_id, user_id))
+                xp = row["xp"]
+                level = row["level"]
+                daily_messages = row["daily_messages"]
+                daily_voice_minutes = row["daily_voice_minutes"]
+                last_update_date = row["last_update_date"]
+                current_streak = row["current_streak"]
+                last_streak_date = row["last_streak_date"]
+                last_update_date = str(last_update_date)[:10] if last_update_date else None
+                last_streak_date = str(last_streak_date)[:10] if last_streak_date else None
+                if last_update_date != today:
+                    daily_messages, daily_voice_minutes = 0, 0
+                    await cursor.execute("""
+                                         UPDATE levels SET daily_messages = 0, daily_voice_minutes = 0, last_update_date = %s
+                                         WHERE guild_id = %s AND user_id = %s
+                                         """, (today, guild_id, user_id))
+                    await db.commit()
 
         return xp, level, daily_messages, daily_voice_minutes, current_streak, last_streak_date
 
     async def _check_and_assign_level_role(self, member: discord.Member, new_level: int):
-        role_config = await get_role_config(self.bot.configdb, member.guild.id)
+        async with self.db.acquire() as db:
+            role_config = await get_role_config(db, member.guild.id)
         if not role_config:
             return
 
@@ -164,7 +155,8 @@ class Leveling(commands.Cog):
                 await member.add_roles(target_role, reason=f"Level {new_level} erreicht")
 
     async def send_level_up_message(self, member: discord.Member, new_level: int):
-        config = await get_channel_config(self.bot.configdb, member.guild.id)
+        async with self.db.acquire() as db:
+            config = await get_channel_config(db, member.guild.id)
         if not config or not config["level_up_channel_id"]:
             return
 
@@ -176,6 +168,12 @@ class Leveling(commands.Cog):
                 color=discord.Color.dark_red()
             )
             embed.set_thumbnail(url=member.display_avatar.url)
+            rest = new_level % 5
+            if rest == 0:
+                embed.add_field(name="🔢 Counting-Save freigeschaltet!", value="Du kannst nun einmal im Counting-Game etwas falsch machen, "
+                                                                               "ohne dass die Zahlenfolge zurückgesetzt wird! Du erhältst einen Save alle 5 Level.")
+                async with db.cursor() as cur:
+                    await cur.execute("""UPDATE stats SET saves = saves + 1 WHERE server_id = %s AND member_id = %s""", (member.guild.id, member.id))
             try:
                 await channel.send(embed=embed)
             except:
@@ -195,11 +193,15 @@ class Leveling(commands.Cog):
             level_up = True
 
         today = datetime.now().strftime('%Y-%m-%d')
-        await self.db.execute("""
-                              UPDATE levels SET xp = ?, level = ?, daily_messages = ?, daily_voice_minutes = ?,
-                                                last_update_date = ?, current_streak = ?, last_streak_date = ?
-                              WHERE guild_id = ? AND user_id = ?
-                              """, (new_xp, new_level, new_msg_count, new_vc_minutes, today, new_streak, new_last_streak_date, guild_id, user_id))
+
+        async with self.db.acquire() as db:
+            async with db.cursor() as cursor:
+                await cursor.execute("""
+                                     UPDATE levels SET xp = %s, level = %s, daily_messages = %s, daily_voice_minutes = %s,
+                                                       last_update_date = %s, current_streak = %s, last_streak_date = %s
+                                     WHERE guild_id = %s AND user_id = %s
+                                     """, (new_xp, new_level, new_msg_count, new_vc_minutes, today, new_streak, new_last_streak_date, guild_id, user_id))
+            await db.commit()
 
         if level_up and member:
             await self.send_level_up_message(member, new_level)
@@ -246,7 +248,6 @@ class Leveling(commands.Cog):
             streak_bonus = min(new_streak, 5)
             xp_to_add = base_xp + streak_bonus
             await self._update_xp_and_counters(guild_id, user_id, xp, level, xp_to_add, daily_messages + 1, daily_voice_minutes, new_streak, new_last_streak_date)
-            await self.db.commit()
 
     @tasks.loop(minutes=1)
     async def voice_xp_task(self):
@@ -266,21 +267,25 @@ class Leveling(commands.Cog):
                     xp, level, dm, dvm, streak, lsd = await self._get_user_data_and_reset_daily_limits(guild.id, member.id)
                     if dvm < self.MAX_VOICE_MINUTES_PER_DAY:
                         await self._update_xp_and_counters(guild.id, member.id, xp, level, self.VOICE_XP_PER_MINUTE * xp_multiplier, dm, dvm + 1, streak, lsd)
-        await self.db.commit()
 
     @voice_xp_task.before_loop
     async def before_voice_xp_task(self):
         await self.bot.wait_until_ready()
 
     async def _create_leaderboard_embed(self, guild, offset, limit, total_users):
-        async with self.db.execute("""
-                                   SELECT user_id, xp, level FROM levels WHERE guild_id = ?
-                                   ORDER BY level DESC, xp DESC LIMIT ? OFFSET ?
-                                   """, (guild.id, limit, offset)) as cursor:
-            top_users = await cursor.fetchall()
+        async with self.db.acquire() as db:
+            async with db.cursor() as cursor:
+                await cursor.execute("""
+                                     SELECT user_id, xp, level FROM levels WHERE guild_id = %s
+                                     ORDER BY level DESC, xp DESC LIMIT %s OFFSET %s
+                                     """, (guild.id, limit, offset))
+                top_users = await cursor.fetchall()
 
         leaderboard_msg = ""
-        for index, (u_id, u_xp, u_lvl) in enumerate(top_users):
+        for index, user_row in enumerate(top_users):
+            u_id = user_row["user_id"]
+            u_xp = user_row["xp"]
+            u_lvl = user_row["level"]
             member = guild.get_member(u_id)
             name = member.display_name if member else f"User {u_id}"
             leaderboard_msg += f"**#{offset + index + 1}.** {name} - **Level {u_lvl}** ({u_xp} XP)\n"
@@ -292,8 +297,12 @@ class Leveling(commands.Cog):
     @discord.app_commands.command(name="leaderboard", description="Zeigt das Level-Ranking an.")
     async def leaderboard_command(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        async with self.db.execute("SELECT COUNT(*) FROM levels WHERE guild_id = ?", (interaction.guild_id,)) as cursor:
-            total = (await cursor.fetchone())[0]
+
+        async with self.db.acquire() as db:
+            async with db.cursor() as cursor:
+                await cursor.execute("SELECT COUNT(*) FROM levels WHERE guild_id = %s", (interaction.guild_id,))
+                row = await cursor.fetchone()
+                total = next(iter(row.values())) if row else 0
 
         if total == 0:
             return await interaction.followup.send("Noch keine Daten vorhanden.")

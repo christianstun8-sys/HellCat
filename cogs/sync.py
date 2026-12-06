@@ -9,7 +9,7 @@ class Synccommand(commands.Cog):
     @commands.command(name="dev-sync")
     async def sync(self, ctx):
         if ctx.author.id != 1235134572157603841:
-            pass
+            return await ctx.send("⛔ Keine Berechtigung.")
 
         loading_embed = discord.Embed(
             title="<a:loading:1442608388134535269> Befehle werden synchronisiert, einen Moment bitte...",
