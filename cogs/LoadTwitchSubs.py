@@ -88,14 +88,12 @@ class StreamAlertPoller(commands.Cog):
         thumbnail_url = f"https://static-cdn.jtvnw.net/previews-ttv/live_user_{stream.user.name}-1280x720.jpg"
         broadcaster_name = stream.user.name
         game_name = stream.game_name
-        time = datetime.now().astimezone()
-        formatted_time = time.strftime("%Y%m%d_%H%M%S")
+
         async with aiohttp.ClientSession() as session:
             async with session.get(thumbnail_url) as resp:
                 if resp.status != 200:
                     return
-                data = await resp.read()
-                file = discord.File(io.BytesIO(data), filename=f"tn_{broadcaster_id}_{formatted_time}.png")
+                thumbnail_data = await resp.read()
 
         for guild_id in guild_ids:
             async with self.db.acquire() as conn:
@@ -108,6 +106,9 @@ class StreamAlertPoller(commands.Cog):
             channel = self.bot.get_channel(channel_id)
             if not channel:
                 continue
+            time = datetime.now().astimezone()
+            formatted_time = time.strftime("%Y%m%d_%H%M%S")
+            file = discord.File(io.BytesIO(thumbnail_data), filename=f"tn_{broadcaster_id}_{formatted_time}.png")
             await channel.send(
                 view=TwitchStreamAlertLayout(
                     broadcaster_name,
