@@ -5,6 +5,9 @@ import asyncio
 import twitchio
 from setup_config_db import get_channel_config, get_guilds_from_stream_alert
 from cogs.TwitchStreamAlert import TwitchStreamAlertLayout
+import aiohttp
+import io
+from datetime import datetime
 
 POLL_INTERVAL = 60
 FALLBACK_AVATAR = "https://img.magnific.com/vektoren-premium/kostenloses-twitch-vektor-logo-twitch-vektor-symbol-logotyp-social-media-symbole_901408-471.jpg"
@@ -85,6 +88,14 @@ class StreamAlertPoller(commands.Cog):
         thumbnail_url = f"https://static-cdn.jtvnw.net/previews-ttv/live_user_{stream.user.name}-1280x720.jpg"
         broadcaster_name = stream.user.name
         game_name = stream.game_name
+        time = datetime.now().astimezone()
+        formatted_time = time.strftime("%Y%m%d_%H%M%S")
+        async with aiohttp.ClientSession() as session:
+            async with session.get(thumbnail_url) as resp:
+                if resp.status != 200:
+                    return
+                data = await resp.read()
+                file = discord.File(io.BytesIO(data), filename=f"tn_{broadcaster_id}_{formatted_time}.png")
 
         for guild_id in guild_ids:
             async with self.db.acquire() as conn:
@@ -100,9 +111,9 @@ class StreamAlertPoller(commands.Cog):
             await channel.send(
                 view=TwitchStreamAlertLayout(
                     broadcaster_name,
-                    thumbnail_url,
                     profile_image_url if profile_image_url else FALLBACK_AVATAR,
-                    game_name
+                    game_name,
+                    file,
                 )
             )
 

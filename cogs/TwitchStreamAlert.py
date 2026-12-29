@@ -4,7 +4,7 @@ from discord.ext import commands
 
 
 class TwitchStreamAlertLayout(ui.LayoutView):
-    def __init__(self, broadcaster_name: str, thumbnail_url: str, avatar_url: str, game_name = None):
+    def __init__(self, broadcaster_name: str, avatar_url: str, game_name = None, thumbnail_file = None):
         super().__init__()
 
         container = ui.Container()
@@ -16,10 +16,11 @@ class TwitchStreamAlertLayout(ui.LayoutView):
         container.add_item(desc)
         container.add_item(ui.Separator())
 
-        thumbnail = ui.MediaGallery()
-        thumbnail.add_item(media=thumbnail_url)
-        container.add_item(thumbnail)
-        container.add_item(ui.Separator())
+        if thumbnail_file:
+            thumbnail = ui.MediaGallery()
+            thumbnail.add_item(media=thumbnail_file)
+            container.add_item(thumbnail)
+            container.add_item(ui.Separator())
 
         row = ui.ActionRow()
         row.add_item(ui.Button(label="Stream ansehen", style=discord.ButtonStyle.url, url=f"https://twitch.tv/{broadcaster_name}"))
